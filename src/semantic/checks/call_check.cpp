@@ -260,8 +260,8 @@ bool CallChecker::validateCall(const std::string& calleeName,
                 continue;
             }
 
-            // Check conversion compatibility using Day 39 implicit conversions
-            if (!isImplicitlyConvertible(*argType, *paramType)) {
+            // Check conversion compatibility (including pointer compatibility and array decay)
+            if (!TypeChecker::isAssignable(*argType, *paramType)) {
                 reportError("incompatible type for argument " + std::to_string(i + 1) +
                             " of '" + calleeName + "': cannot convert '" +
                             argType->toString() + "' to '" + paramType->toString() + "'",

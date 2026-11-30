@@ -104,8 +104,8 @@ bool ReturnChecker::validateReturn(const ReturnStmt& ret,
         return false;
     }
 
-    // Check implicit conversion compatibility using Day 39 APIs (Requirement 5)
-    if (!isImplicitlyConvertible(*exprType, expectedType)) {
+    // Check return compatibility (including pointer compatibility and array decay)
+    if (!TypeChecker::isAssignable(*exprType, expectedType)) {
         std::string msg = fnName.empty()
             ? "incompatible return type: cannot convert '" + exprType->toString() + "' to '" + expectedType.toString() + "'"
             : "incompatible return type in function '" + fnName + "': cannot convert '" + exprType->toString() + "' to '" + expectedType.toString() + "'";

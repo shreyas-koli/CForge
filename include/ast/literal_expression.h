@@ -26,6 +26,9 @@ public:
     LiteralKind kind() const { return m_kind; }
     const std::string& value() const { return m_value; }
 
+    // Decodes surrounding quotes and escape sequences for LiteralKind::String (Day 62)
+    std::string decodedString() const;
+
     std::string toString() const override;
 
 private:

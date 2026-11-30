@@ -3,6 +3,7 @@
 #include "ast/variable_declaration.h"
 #include "ast/var_decl.h"
 #include "ast/program.h"
+#include "ast/literal_expression.h"
 #include "ast/storage_class.h"
 #include "types/type.h"
 
@@ -435,6 +436,8 @@ std::unique_ptr<VarDecl> Parser::parseVarDecl() {
     std::string name = nameTok.lexeme;
 
     // Array declarator: one or more consecutive '[' size ']' dimensions (Day 54 / Day 56)
+    // or unsized '[]' for string-literal character array initialization (Day 62)
+    bool hasUnsizedArray = false;
     if (!isAtEnd() && check(TokenType::Punctuation) && peek().lexeme == "[") {
         // Collect all dimension sizes in declaration order: int a[D0][D1][D2]
         std::vector<std::size_t> dims;
@@ -449,6 +452,13 @@ std::unique_ptr<VarDecl> Parser::parseVarDecl() {
 
             // Empty array size: '[]'
             if (check(TokenType::Punctuation) && peek().lexeme == "]") {
+                advance(); // consume ']'
+                // Unsized '[]' is only permitted for a single-dimensional array followed by '='
+                if (dims.empty() && !hasUnsizedArray &&
+                    !isAtEnd() && check(TokenType::Operator) && peek().lexeme == "=") {
+                    hasUnsizedArray = true;
+                    break;
+                }
                 error("Expected array size between '[' and ']'");
                 return nullptr;
             }
@@ -490,12 +500,14 @@ std::unique_ptr<VarDecl> Parser::parseVarDecl() {
             dims.push_back(static_cast<std::size_t>(parsedSize));
         }
 
+        // If '[]' was followed by another '[' (e.g. 'int a[][4]'), reject as missing size
+        if (hasUnsizedArray && !isAtEnd() && check(TokenType::Punctuation) && peek().lexeme == "[") {
+            error("Expected array size between '[' and ']'");
+            return nullptr;
+        }
+
         // Construct nested ArrayType from innermost dimension outward so that
         // the outermost dimension (dims[0]) becomes the outermost ArrayType.
-        // For int a[3][4]: dims = {3, 4}
-        //   Step 1: ArrayType(int,   4)         <- innermost
-        //   Step 2: ArrayType(above, 3)         <- outermost
-        // Result: ArrayType(size=3, elem=ArrayType(size=4, elem=int))
         for (auto it = dims.rbegin(); it != dims.rend(); ++it) {
             type = std::make_shared<ArrayType>(std::move(type), *it);
         }
@@ -503,10 +515,16 @@ std::unique_ptr<VarDecl> Parser::parseVarDecl() {
 
     std::unique_ptr<Expression> initializer = nullptr;
     if (!isAtEnd() && check(TokenType::Operator) && peek().lexeme == "=") {
-        if (type && type->isArray()) {
+        const bool isSingleDimArray = type && type->isArray() &&
+            static_cast<const ArrayType*>(type.get())->elementType() &&
+            !static_cast<const ArrayType*>(type.get())->elementType()->isArray();
+
+        // Non-string array initializers remain unsupported (e.g. 'int a[10] = 5;')
+        if (type && type->isArray() && !(isSingleDimArray && peekNext().type == TokenType::String)) {
             error("Array initialization is not supported");
             return nullptr;
         }
+
         advance(); // consume '='
 
         if (isAtEnd() || (check(TokenType::Punctuation) && peek().lexeme == ";")) {
@@ -521,6 +539,37 @@ std::unique_ptr<VarDecl> Parser::parseVarDecl() {
             }
             return nullptr;
         }
+
+        if (hasUnsizedArray) {
+            const auto* strLit = dynamic_cast<const LiteralExpression*>(initializer.get());
+            if (!strLit || strLit->kind() != LiteralKind::String) {
+                error("Array initialization is not supported");
+                return nullptr;
+            }
+            if (!type || !type->isChar()) {
+                error("Only character arrays can be initialized with a string literal");
+                return nullptr;
+            }
+            const std::size_t decodedLen = strLit->decodedString().size();
+            type = std::make_shared<ArrayType>(std::move(type), decodedLen + 1);
+        } else if (type && type->isArray()) {
+            const auto* strLit = dynamic_cast<const LiteralExpression*>(initializer.get());
+            const auto* arrType = static_cast<const ArrayType*>(type.get());
+            if (!strLit || strLit->kind() != LiteralKind::String) {
+                error("Array initialization is not supported");
+                return nullptr;
+            }
+            if (arrType->elementType() && arrType->elementType()->isChar()) {
+                const std::size_t decodedLen = strLit->decodedString().size();
+                if (arrType->arraySize() < decodedLen) {
+                    error("Initializer-string for char array is too long");
+                    return nullptr;
+                }
+            }
+        }
+    } else if (hasUnsizedArray) {
+        error("Expected array size between '[' and ']'");
+        return nullptr;
     }
 
     if (isAtEnd() || !check(TokenType::Punctuation) || peek().lexeme != ";") {

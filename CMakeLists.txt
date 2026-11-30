@@ -116,6 +116,8 @@ add_executable(cforge_tests
     tests/parser/test_multidimensional_arrays.cpp
     tests/parser/test_pointer_declaration.cpp
     tests/parser/test_address_of.cpp
+    tests/parser/test_dereference.cpp
+    tests/parser/test_string_array_init.cpp
     tests/parser/test_const_qualifier.cpp
     tests/parser/test_function_parameter_types.cpp
     tests/parser/test_function_return_types.cpp
@@ -127,6 +129,9 @@ add_executable(cforge_tests
     tests/semantic/test_redeclaration.cpp
     tests/semantic/test_undeclared.cpp
     tests/semantic/test_type_checker.cpp
+    tests/semantic/test_pointer_assignment.cpp
+    tests/semantic/test_pointer_arithmetic.cpp
+    tests/arrays_pointers/test_array_pointer_integration.cpp
     tests/semantic/test_call_check.cpp
     tests/semantic/test_return_check.cpp
     tests/semantic/test_diagnostics.cpp

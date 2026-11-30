@@ -443,8 +443,8 @@ TEST_CASE("parsePrimary: empty parentheses '()' fails cleanly", "[parser][paren]
     CHECK(parser.isAtEnd());
 }
 
-TEST_CASE("parsePrimary: invalid enclosed syntax '(*' fails cleanly", "[parser][paren][error]") {
-    Parser parser = makeParser("(*");
+TEST_CASE("parsePrimary: invalid enclosed syntax '(/' fails cleanly", "[parser][paren][error]") {
+    Parser parser = makeParser("(/");
     auto expr = parser.parsePrimary();
 
     CHECK(expr == nullptr);
@@ -1022,13 +1022,13 @@ TEST_CASE("parseExpression: missing right operand before punctuation 'a * ;' fai
     CHECK(parser.peek().type == TokenType::Punctuation);
 }
 
-TEST_CASE("parseExpression: leading binary operator '* a' fails cleanly without consuming '*'", "[parser][binary][error]") {
-    Parser parser = makeParser("* a");
+TEST_CASE("parseExpression: leading binary operator '/ a' fails cleanly without consuming '/'", "[parser][binary][error]") {
+    Parser parser = makeParser("/ a");
     auto expr = parser.parseExpression();
 
     CHECK(expr == nullptr);
     CHECK_FALSE(parser.isAtEnd());
-    CHECK(parser.peek().lexeme == "*");
+    CHECK(parser.peek().lexeme == "/");
     CHECK(parser.peek().type == TokenType::Operator);
 }
 

@@ -68,7 +68,96 @@ std::shared_ptr<Type> TypeChecker::commonType(const std::shared_ptr<Type>& t1,
     return commonType(*t1, *t2);
 }
 
+static bool isPointerAssignable(const PointerType& source, const PointerType& destination) {
+    const Type* srcPointee = source.pointeeType();
+    const Type* dstPointee = destination.pointeeType();
+    if (!srcPointee || !dstPointee) {
+        return false;
+    }
+
+    // Immediate pointee must not discard const or volatile qualifiers
+    // (e.g., const int* -> int* is invalid, while int* -> const int* is valid).
+    if (srcPointee->isConst() && !dstPointee->isConst()) {
+        return false;
+    }
+    if (srcPointee->isVolatile() && !dstPointee->isVolatile()) {
+        return false;
+    }
+
+    // Object pointer <-> void* compatibility (C17 §6.5.16.1)
+    if (srcPointee->isVoid() || dstPointee->isVoid()) {
+        return true;
+    }
+
+    // Deeper pointer levels require exact qualifier equality (e.g. int** -> const int**
+    // is invalid), while the immediate pointee may gain const/volatile qualifiers.
+    if (srcPointee->isConst() != dstPointee->isConst() ||
+        srcPointee->isVolatile() != dstPointee->isVolatile()) {
+        auto normalizedSrc = srcPointee->withConst(false)->withVolatile(false);
+        auto normalizedDst = dstPointee->withConst(false)->withVolatile(false);
+        return normalizedSrc && normalizedDst && normalizedSrc->equals(*normalizedDst);
+    }
+
+    return srcPointee->equals(*dstPointee);
+}
+
+static bool isLvalueExpr(const Expression* expr) {
+    if (dynamic_cast<const IdentifierExpression*>(expr) != nullptr ||
+        dynamic_cast<const IndexExpr*>(expr) != nullptr) {
+        return true;
+    }
+    if (const auto* un = dynamic_cast<const UnaryExpr*>(expr)) {
+        return un->op() == "*";
+    }
+    return false;
+}
+
+static std::shared_ptr<Type> decayArrayType(const std::shared_ptr<Type>& type) {
+    if (!type || !type->isArray()) {
+        return type;
+    }
+    const auto* arr = dynamic_cast<const ArrayType*>(type.get());
+    if (!arr || !arr->elementTypeShared()) {
+        return nullptr;
+    }
+    return Type::getPointer(arr->elementTypeShared());
+}
+
+static std::shared_ptr<Type> unqualifiedResultType(const std::shared_ptr<Type>& type) {
+    if (!type) {
+        return nullptr;
+    }
+    if (type->isPrimitive()) {
+        return Type::getPrimitive(type->kind());
+    }
+    if (type->isPointer() && (type->isConst() || type->isVolatile())) {
+        const auto* ptr = dynamic_cast<const PointerType*>(type.get());
+        return ptr ? Type::getPointer(ptr->pointeeTypeShared()) : nullptr;
+    }
+    return type;
+}
+
 bool TypeChecker::isAssignable(const Type& source, const Type& destination) {
+    if (destination.isPointer()) {
+        const auto* dstPtr = dynamic_cast<const PointerType*>(&destination);
+        if (!dstPtr) {
+            return false;
+        }
+        if (source.isPointer()) {
+            const auto* srcPtr = dynamic_cast<const PointerType*>(&source);
+            return srcPtr && isPointerAssignable(*srcPtr, *dstPtr);
+        }
+        // Expression-level array-to-pointer decay in assignment/initialization contexts
+        if (source.isArray()) {
+            const auto* srcArr = dynamic_cast<const ArrayType*>(&source);
+            if (!srcArr || !srcArr->elementTypeShared()) {
+                return false;
+            }
+            PointerType decayedSrc(srcArr->elementTypeShared());
+            return isPointerAssignable(decayedSrc, *dstPtr);
+        }
+        return false;
+    }
     return isImplicitlyConvertible(source, destination);
 }
 
@@ -77,7 +166,7 @@ bool TypeChecker::isAssignable(const std::shared_ptr<Type>& source,
     if (!source || !destination) {
         return false;
     }
-    return isImplicitlyConvertible(*source, *destination);
+    return isAssignable(*source, *destination);
 }
 
 bool TypeChecker::isStrictlyImplicitConversion(const Type& source, const Type& destination) {
@@ -108,6 +197,9 @@ std::shared_ptr<Type> TypeChecker::inferType(const Expression& expr) {
     }
     if (const auto* unary = dynamic_cast<const UnaryExpr*>(&expr)) {
         return inferUnary(*unary);
+    }
+    if (const auto* idx = dynamic_cast<const IndexExpr*>(&expr)) {
+        return inferIndex(*idx);
     }
     if (const auto* assign = dynamic_cast<const AssignExpr*>(&expr)) {
         return inferAssign(*assign);
@@ -237,7 +329,45 @@ std::shared_ptr<Type> TypeChecker::inferBinary(const BinaryExpr& bin) {
         return Type::getInt();
     }
 
-    // 6. Arithmetic operators (+, -, *, /) require arithmetic operands
+    // 6. Arithmetic operators (+, -, *, /)
+    if (op == "+" || op == "-") {
+        auto effLeft = leftType->isArray() ? decayArrayType(leftType) : leftType;
+        auto effRight = rightType->isArray() ? decayArrayType(rightType) : rightType;
+        if (!effLeft || !effRight) {
+            return nullptr;
+        }
+        if (effLeft->isPointer() || effRight->isPointer()) {
+            std::shared_ptr<Type> ptrOperand;
+            if (op == "+" && effLeft->isPointer() && effRight->isInteger()) {
+                ptrOperand = effLeft;
+            } else if (op == "+" && effLeft->isInteger() && effRight->isPointer()) {
+                ptrOperand = effRight;
+            } else if (op == "-" && effLeft->isPointer() && effRight->isInteger()) {
+                ptrOperand = effLeft;
+            } else {
+                reportError("invalid operands to binary operator '" + op + "' (have '" +
+                            leftType->toString() + "' and '" + rightType->toString() + "')",
+                            bin.location());
+                return nullptr;
+            }
+
+            const auto* ptrType = dynamic_cast<const PointerType*>(ptrOperand.get());
+            if (!ptrType || !ptrType->pointeeType() || ptrType->pointeeType()->isUnknown()) {
+                reportError("invalid pointer operand '" + ptrOperand->toString() +
+                            "' to binary operator '" + op + "'",
+                            bin.location());
+                return nullptr;
+            }
+            if (ptrType->pointeeType()->isVoid()) {
+                reportError("cannot perform pointer arithmetic on pointer to void ('" +
+                            ptrOperand->toString() + "')",
+                            bin.location());
+                return nullptr;
+            }
+            return unqualifiedResultType(ptrOperand);
+        }
+    }
+
     if (op == "+" || op == "-" || op == "*" || op == "/") {
         auto common = commonType(*leftType, *rightType);
         if (!common) {
@@ -317,17 +447,94 @@ std::shared_ptr<Type> TypeChecker::inferUnary(const UnaryExpr& unary) {
         return Type::getPrimitive(operandType->kind());
     }
 
-    // 5. Address-of operator (&) — Day 58
+    // 5. Address-of operator (&) — Day 58 & Day 63
     if (op == "&") {
-        if (!dynamic_cast<const IdentifierExpression*>(unary.operand())) {
+        if (!isLvalueExpr(unary.operand())) {
             reportError("lvalue required as unary '&' operand", unary.location());
             return nullptr;
         }
         return Type::getPointer(operandType);
     }
 
+    // 6. Dereference operator (*) — Day 59
+    if (op == "*") {
+        if (!operandType->isPointer()) {
+            reportError("indirection requires pointer operand ('" +
+                        operandType->toString() + "' invalid)",
+                        unary.location());
+            return nullptr;
+        }
+        const auto* ptrType = dynamic_cast<const PointerType*>(operandType.get());
+        if (!ptrType || !ptrType->pointeeTypeShared()) {
+            reportError("cannot dereference incomplete pointer type '" +
+                        operandType->toString() + "'",
+                        unary.location());
+            return nullptr;
+        }
+        if (ptrType->pointeeType()->isVoid()) {
+            reportError("cannot dereference pointer to void ('" +
+                        operandType->toString() + "')",
+                        unary.location());
+            return nullptr;
+        }
+        return ptrType->pointeeTypeShared();
+    }
+
     reportError("unsupported unary operator '" + op + "'", unary.location());
     return nullptr;
+}
+
+std::shared_ptr<Type> TypeChecker::inferIndex(const IndexExpr& idx) {
+    if (!idx.base() || !idx.index()) {
+        return nullptr;
+    }
+
+    auto baseType = inferType(*idx.base());
+    auto indexType = inferType(*idx.index());
+    if (!baseType || !indexType) {
+        return nullptr;
+    }
+
+    // Standard C subscripting: E1[E2] is equivalent to *((E1) + (E2)),
+    // requiring one pointer (or decayed array) operand and one integer operand.
+    std::shared_ptr<Type> ptrOperand;
+    std::shared_ptr<Type> intOperand;
+
+    if (baseType->isArray() || baseType->isPointer()) {
+        ptrOperand = baseType->isArray() ? decayArrayType(baseType) : baseType;
+        intOperand = indexType;
+    } else if (indexType->isArray() || indexType->isPointer()) {
+        ptrOperand = indexType->isArray() ? decayArrayType(indexType) : indexType;
+        intOperand = baseType;
+    } else {
+        reportError("subscripted value is neither array nor pointer (have '" +
+                    baseType->toString() + "')",
+                    idx.location());
+        return nullptr;
+    }
+
+    if (!intOperand->isInteger()) {
+        reportError("array subscript is not an integer (have '" +
+                    intOperand->toString() + "')",
+                    idx.location());
+        return nullptr;
+    }
+
+    const auto* ptrType = dynamic_cast<const PointerType*>(ptrOperand.get());
+    if (!ptrType || !ptrType->pointeeTypeShared() || ptrType->pointeeType()->isUnknown()) {
+        reportError("invalid pointer operand '" + baseType->toString() + "' in subscript",
+                    idx.location());
+        return nullptr;
+    }
+
+    if (ptrType->pointeeType()->isVoid()) {
+        reportError("cannot subscript pointer to void ('" +
+                    ptrType->toString() + "')",
+                    idx.location());
+        return nullptr;
+    }
+
+    return ptrType->pointeeTypeShared();
 }
 
 std::shared_ptr<Type> TypeChecker::inferAssign(const AssignExpr& assign) {
@@ -335,12 +542,14 @@ std::shared_ptr<Type> TypeChecker::inferAssign(const AssignExpr& assign) {
         return nullptr;
     }
 
-    // Left operand must be an lvalue
-    const auto* idLeft = dynamic_cast<const IdentifierExpression*>(assign.left());
-    if (!idLeft) {
+    // Left operand must be an lvalue (variable, subscript, or dereferenced pointer)
+    if (!isLvalueExpr(assign.left())) {
         reportError("expression is not assignable", assign.location());
         return nullptr;
     }
+
+    const auto* idLeft = dynamic_cast<const IdentifierExpression*>(assign.left());
+    std::string targetName = idLeft ? idLeft->name() : "";
 
     auto leftType = inferType(*assign.left());
     auto rightType = inferType(*assign.right());
@@ -348,10 +557,17 @@ std::shared_ptr<Type> TypeChecker::inferAssign(const AssignExpr& assign) {
         return nullptr;
     }
 
-    // Cannot assign to const-qualified variable
+    // Arrays are non-modifiable lvalues in C
+    if (leftType->isArray()) {
+        reportError("assignment to expression with array type '" +
+                    leftType->toString() + "'", assign.location(), targetName);
+        return nullptr;
+    }
+
+    // Cannot assign to const-qualified lvalue
     if (leftType->isConst()) {
         reportError("cannot assign to variable with const-qualified type '" +
-                    leftType->toString() + "'", assign.location(), idLeft->name());
+                    leftType->toString() + "'", assign.location(), targetName);
         return nullptr;
     }
 
@@ -359,13 +575,13 @@ std::shared_ptr<Type> TypeChecker::inferAssign(const AssignExpr& assign) {
 
     // Direct assignment: '='
     if (op == "=") {
-        if (!isImplicitlyConvertible(*rightType, *leftType)) {
+        if (!isAssignable(*rightType, *leftType)) {
             reportError("incompatible types in assignment (cannot convert '" +
                         rightType->toString() + "' to '" + leftType->toString() + "')",
-                        assign.location(), idLeft->name());
+                        assign.location(), targetName);
             return nullptr;
         }
-        return Type::getPrimitive(leftType->kind());
+        return unqualifiedResultType(leftType);
     }
 
     // Compound assignments: '+=', '-=', '*=', '/='
@@ -373,17 +589,17 @@ std::shared_ptr<Type> TypeChecker::inferAssign(const AssignExpr& assign) {
         if (!leftType->isArithmetic() || !rightType->isArithmetic()) {
             reportError("invalid operands to compound assignment '" + op + "' ('" +
                         leftType->toString() + "' and '" + rightType->toString() + "')",
-                        assign.location(), idLeft->name());
+                        assign.location(), targetName);
             return nullptr;
         }
         auto resultType = commonType(*leftType, *rightType);
-        if (!resultType || !isImplicitlyConvertible(*resultType, *leftType)) {
+        if (!resultType || !isAssignable(*resultType, *leftType)) {
             reportError("incompatible types in compound assignment '" + op + "' ('" +
                         rightType->toString() + "' to '" + leftType->toString() + "')",
-                        assign.location(), idLeft->name());
+                        assign.location(), targetName);
             return nullptr;
         }
-        return Type::getPrimitive(leftType->kind());
+        return unqualifiedResultType(leftType);
     }
 
     reportError("unsupported assignment operator '" + op + "'", assign.location());
@@ -662,16 +878,46 @@ bool TypeChecker::checkFunction(const Function& fn) {
     return ok;
 }
 
+static std::string checkStringArrayInitializer(const Type* targetType,
+                                               const LiteralExpression& lit) {
+    if (!targetType) {
+        return "invalid target type for string literal";
+    }
+    const auto* arrType = dynamic_cast<const ArrayType*>(targetType);
+    if (!arrType || !arrType->elementType() || !arrType->elementType()->isChar()) {
+        return "incompatible types in initialization (cannot initialize '" +
+               targetType->toString() + "' with string literal)";
+    }
+    const std::size_t decodedLen = lit.decodedString().size();
+    if (arrType->arraySize() < decodedLen) {
+        return "initializer-string for array of 'char' is too long (array size " +
+               std::to_string(arrType->arraySize()) + ", requires at least " +
+               std::to_string(decodedLen) + ")";
+    }
+    return {};
+}
+
 bool TypeChecker::checkVarDecl(const VarDecl& varDecl) {
     m_table.insert(varDecl);
 
-    if (varDecl.hasInitializer() && varDecl.initializer()) {
+    if (varDecl.hasInitializer() && varDecl.initializer() && varDecl.type()) {
+        if (const auto* lit = dynamic_cast<const LiteralExpression*>(varDecl.initializer())) {
+            if (lit->kind() == LiteralKind::String) {
+                std::string err = checkStringArrayInitializer(varDecl.type(), *lit);
+                if (!err.empty()) {
+                    reportError(err, varDecl.location(), varDecl.name());
+                    return false;
+                }
+                return true;
+            }
+        }
+
         auto initType = inferType(*varDecl.initializer());
         if (!initType) {
             return false;
         }
 
-        if (!isImplicitlyConvertible(*initType, *varDecl.type())) {
+        if (!isAssignable(*initType, *varDecl.type())) {
             reportError("incompatible types in initialization (cannot convert '" +
                         initType->toString() + "' to '" + varDecl.type()->toString() + "')",
                         varDecl.location(), varDecl.name());
@@ -686,13 +932,24 @@ bool TypeChecker::checkVariableDeclaration(const VariableDeclaration& varDecl) {
         m_table.insert(varDecl);
     }
 
-    if (varDecl.hasInitializer() && varDecl.initializer()) {
+    if (varDecl.hasInitializer() && varDecl.initializer() && varDecl.declaredType()) {
+        if (const auto* lit = dynamic_cast<const LiteralExpression*>(varDecl.initializer())) {
+            if (lit->kind() == LiteralKind::String) {
+                std::string err = checkStringArrayInitializer(varDecl.declaredType(), *lit);
+                if (!err.empty()) {
+                    reportError(err, varDecl.location(), varDecl.name());
+                    return false;
+                }
+                return true;
+            }
+        }
+
         auto initType = inferType(*varDecl.initializer());
         if (!initType) {
             return false;
         }
 
-        if (varDecl.declaredType() && !isImplicitlyConvertible(*initType, *varDecl.declaredType())) {
+        if (!isAssignable(*initType, *varDecl.declaredType())) {
             reportError("incompatible types in initialization (cannot convert '" +
                         initType->toString() + "' to '" + varDecl.declaredType()->toString() + "')",
                         varDecl.location(), varDecl.name());
