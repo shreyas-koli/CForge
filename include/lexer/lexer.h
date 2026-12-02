@@ -123,7 +123,9 @@ TokenType lookupKeyword(const std::string& text);
 // =============================================================================
 //
 // Given the character that follows a backslash in a C source literal,
-// returns the decoded character value.
+// writes the decoded character value to outChar and returns true, or
+// returns false (without setting outChar as valid) if the escape sequence
+// is unsupported or invalid in the current CForge subset.
 //
 // Supported sequences (Day 7):
 //   \n  ->  newline  ('\n')
@@ -134,10 +136,10 @@ TokenType lookupKeyword(const std::string& text);
 //   \0  ->  null     ('\0')
 //   \r  ->  carriage return ('\r')
 //
-// Unknown escape: returns '\0' (the lexer emits the source characters
-// as-is in the lexeme; a later phase reports the diagnostic).
+// Unsupported or invalid escape: returns false so callers can reject it
+// explicitly without confusing it with a legitimate '\0'.
 //
-char decodeEscape(char escapedChar);
+bool decodeEscape(char escapedChar, char& outChar) noexcept;
 
 // =============================================================================
 // isLexerError()

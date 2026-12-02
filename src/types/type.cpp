@@ -1,6 +1,7 @@
 #include "types/type.h"
 
 #include <array>
+#include <limits>
 #include <unordered_map>
 
 // =============================================================================
@@ -323,8 +324,47 @@ ArrayType::ArrayType(std::shared_ptr<Type> elementType, std::size_t size)
     }
 }
 
+static bool computeArrayByteSize(const Type* elementType,
+                                 std::size_t count,
+                                 std::size_t& outSize) noexcept {
+    outSize = 0;
+    if (!elementType || count == 0) {
+        return false;
+    }
+
+    std::size_t elemSize = 0;
+    if (elementType->isArray()) {
+        const auto* innerArr = dynamic_cast<const ArrayType*>(elementType);
+        if (!innerArr || !innerArr->trySizeInBytes(elemSize)) {
+            return false;
+        }
+    } else {
+        elemSize = elementType->size();
+        if (elemSize == 0) {
+            return false;
+        }
+    }
+
+    if (count > std::numeric_limits<std::size_t>::max() / elemSize) {
+        return false;
+    }
+
+    outSize = count * elemSize;
+    return true;
+}
+
+bool ArrayType::trySizeInBytes(std::size_t& outSize) const noexcept {
+    return computeArrayByteSize(m_elementType.get(), m_size, outSize);
+}
+
+bool ArrayType::hasValidSize() const noexcept {
+    std::size_t ignored = 0;
+    return trySizeInBytes(ignored);
+}
+
 std::size_t ArrayType::sizeInBytes() const noexcept {
-    return m_elementType ? m_size * m_elementType->size() : 0;
+    std::size_t total = 0;
+    return trySizeInBytes(total) ? total : 0;
 }
 
 std::size_t ArrayType::size() const {
@@ -369,17 +409,21 @@ std::shared_ptr<Type> ArrayType::withConst(bool isConst) const {
     if (!m_elementType) {
         return nullptr;
     }
-    return std::make_shared<ArrayType>(m_elementType->withConst(isConst), m_size);
+    return Type::getArray(m_elementType->withConst(isConst), m_size);
 }
 
 std::shared_ptr<Type> ArrayType::withVolatile(bool isVolatile) const {
     if (!m_elementType) {
         return nullptr;
     }
-    return std::make_shared<ArrayType>(m_elementType->withVolatile(isVolatile), m_size);
+    return Type::getArray(m_elementType->withVolatile(isVolatile), m_size);
 }
 
 std::shared_ptr<ArrayType> Type::getArray(std::shared_ptr<Type> elementType, std::size_t size) {
+    std::size_t totalBytes = 0;
+    if (!computeArrayByteSize(elementType.get(), size, totalBytes)) {
+        return nullptr;
+    }
     return std::make_shared<ArrayType>(std::move(elementType), size);
 }
 

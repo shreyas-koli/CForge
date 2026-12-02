@@ -1,6 +1,8 @@
 #include <catch2/catch.hpp>
 
 #include "semantic/checks/return_check.h"
+#include "semantic/checks/call_check.h"
+#include "semantic/checks/undeclared.h"
 #include "semantic/symbol_table.h"
 #include "semantic/type_checker.h"
 #include "ast/compound_stmt.h"
@@ -685,5 +687,330 @@ TEST_CASE("ReturnCheck: 15 - Additional control flow, loops, and state managemen
         checker.clear();
         CHECK_FALSE(checker.hasErrors());
         CHECK(checker.errorCount() == 0);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 16. DEF-002B Regression Tests: Propagate TypeChecker Diagnostics in Returns
+// -----------------------------------------------------------------------------
+TEST_CASE("ReturnCheck: 16 - DEF-002B propagates TypeChecker diagnostics cleanly", "[semantic][return_check][def002b]") {
+    auto populateSymbols = [](SymbolTable& tbl) {
+        tbl.insert(Symbol::createVariable("x", Type::getInt()));
+        tbl.insert(Symbol::createVariable("p", Type::getPointer(Type::getInt())));
+        tbl.insert(Symbol::createVariable("fp", Type::getPointer(Type::getFloat())));
+        tbl.insert(Symbol::createVariable("cp", Type::getPointer(Type::getInt()->withConst(true))));
+        tbl.insert(Symbol::createVariable("pp", Type::getPointer(Type::getPointer(Type::getInt()))));
+        tbl.insert(Symbol::createVariable("arr", Type::getArray(Type::getInt(), 4)));
+    };
+
+    SECTION("Group A: Return expression TypeChecker errors propagate without mismatch cascades") {
+        SymbolTable table;
+        populateSymbols(table);
+        ReturnChecker checker(table);
+        auto expectedPtr = Type::getPointer(Type::getInt());
+
+        SECTION("return *x where x is int") {
+            auto ret = parseReturn("\n  return *x;");
+            REQUIRE(ret != nullptr);
+            REQUIRE(ret->expression() != nullptr);
+
+            CHECK_FALSE(checker.checkReturn(*ret, *expectedPtr, "bad_deref"));
+            CHECK(checker.hasErrors());
+            REQUIRE(checker.errorCount() == 1);
+            REQUIRE(checker.diagnostics().size() == 1);
+            const auto& diag = checker.diagnostics()[0];
+            CHECK(diag.severity == DiagnosticSeverity::Error);
+            CHECK(diag.message.find("indirection requires pointer operand") != std::string::npos);
+            CHECK(diag.message.find("incompatible return type") == std::string::npos);
+            CHECK(diag.location.line == ret->expression()->location().line);
+            CHECK(diag.location.column == ret->expression()->location().column);
+            CHECK(diag.location.line == 2);
+        }
+
+        SECTION("return arr[1.5] with non-integer subscript") {
+            auto ret = parseReturn("\n\n  return arr[1.5];");
+            REQUIRE(ret != nullptr);
+            REQUIRE(ret->expression() != nullptr);
+
+            CHECK_FALSE(checker.checkReturn(*ret, *expectedPtr, "bad_index"));
+            CHECK(checker.hasErrors());
+            REQUIRE(checker.errorCount() == 1);
+            REQUIRE(checker.diagnostics().size() == 1);
+            const auto& diag = checker.diagnostics()[0];
+            CHECK(diag.severity == DiagnosticSeverity::Error);
+            CHECK(diag.message.find("array subscript is not an integer") != std::string::npos);
+            CHECK(diag.message.find("incompatible return type") == std::string::npos);
+            CHECK(diag.location.line == ret->expression()->location().line);
+            CHECK(diag.location.column == ret->expression()->location().column);
+            CHECK(diag.location.line == 3);
+        }
+
+        SECTION("return p + 1.5 with invalid pointer arithmetic") {
+            auto ret = parseReturn("return p + 1.5;");
+            REQUIRE(ret != nullptr);
+            REQUIRE(ret->expression() != nullptr);
+
+            CHECK_FALSE(checker.checkReturn(*ret, *expectedPtr, "bad_ptr_arith"));
+            CHECK(checker.hasErrors());
+            REQUIRE(checker.errorCount() == 1);
+            REQUIRE(checker.diagnostics().size() == 1);
+            const auto& diag = checker.diagnostics()[0];
+            CHECK(diag.severity == DiagnosticSeverity::Error);
+            CHECK(diag.message.find("invalid operands to binary operator '+'") != std::string::npos);
+            CHECK(diag.message.find("incompatible return type") == std::string::npos);
+            CHECK(diag.location.line == ret->expression()->location().line);
+            CHECK(diag.location.column == ret->expression()->location().column);
+        }
+    }
+
+    SECTION("Group B: Valid pointer and integer returns pass cleanly") {
+        SymbolTable table;
+        populateSymbols(table);
+        ReturnChecker checker(table);
+        auto expectedPtr = Type::getPointer(Type::getInt());
+        auto expectedInt = Type::getInt();
+
+        for (const char* stmtSrc : {"return p;", "return &x;", "return arr;", "return p + 1;"}) {
+            auto ret = parseReturn(stmtSrc);
+            REQUIRE(ret != nullptr);
+            CHECK(checker.checkReturn(*ret, *expectedPtr, "valid_ptr"));
+            CHECK_FALSE(checker.hasErrors());
+            CHECK(checker.errorCount() == 0);
+        }
+
+        for (const char* stmtSrc : {"return x;", "return *p;", "return arr[0];"}) {
+            auto ret = parseReturn(stmtSrc);
+            REQUIRE(ret != nullptr);
+            CHECK(checker.checkReturn(*ret, *expectedInt, "valid_int"));
+            CHECK_FALSE(checker.hasErrors());
+            CHECK(checker.errorCount() == 0);
+        }
+    }
+
+    SECTION("Group C: Direct return compatibility checks remain accurate") {
+        SymbolTable table;
+        populateSymbols(table);
+        ReturnChecker checker(table);
+        auto expectedPtr = Type::getPointer(Type::getInt());
+
+        SECTION("Incompatible pointer type") {
+            auto ret = parseReturn("return fp;");
+            REQUIRE(ret != nullptr);
+            CHECK_FALSE(checker.checkReturn(*ret, *expectedPtr, "mismatch_ptr"));
+            REQUIRE(checker.errorCount() == 1);
+            CHECK(checker.diagnostics()[0].message.find("incompatible return type") != std::string::npos);
+        }
+
+        SECTION("Const-discarding pointer return fails") {
+            auto ret = parseReturn("return cp;");
+            REQUIRE(ret != nullptr);
+            CHECK_FALSE(checker.checkReturn(*ret, *expectedPtr, "discard_const"));
+            REQUIRE(checker.errorCount() == 1);
+            CHECK(checker.diagnostics()[0].message.find("incompatible return type") != std::string::npos);
+        }
+
+        SECTION("Void function returning a value fails") {
+            auto ret = parseReturn("return 42;");
+            REQUIRE(ret != nullptr);
+            CHECK_FALSE(checker.checkReturn(*ret, *Type::getVoid(), "void_fn"));
+            REQUIRE(checker.errorCount() == 1);
+            CHECK(checker.diagnostics()[0].message.find("void function") != std::string::npos);
+        }
+
+        SECTION("Non-void function empty return fails") {
+            auto ret = parseReturn("return;");
+            REQUIRE(ret != nullptr);
+            CHECK_FALSE(checker.checkReturn(*ret, *Type::getInt(), "int_fn"));
+            REQUIRE(checker.errorCount() == 1);
+            CHECK(checker.diagnostics()[0].message.find("non-void function") != std::string::npos);
+        }
+
+        SECTION("Implicit numeric conversion succeeds") {
+            auto ret = parseReturn("return x;");
+            REQUIRE(ret != nullptr);
+            CHECK(checker.checkReturn(*ret, *Type::getFloat(), "float_fn"));
+            CHECK_FALSE(checker.hasErrors());
+            CHECK(checker.errorCount() == 0);
+        }
+    }
+
+    SECTION("Group D: Undeclared identifier diagnostic ownership stays with UndeclaredChecker") {
+        SymbolTable undeclTable;
+        UndeclaredChecker undeclChecker(undeclTable);
+
+        auto fnUndecl = std::make_unique<Function>("f_undecl", Type::getInt());
+        fnUndecl->setIsDefinition(true);
+        auto bodyUndecl = std::make_unique<CompoundStmt>();
+        bodyUndecl->addStatement(parseReturn("return missing;"));
+        fnUndecl->addBodyStatement(std::move(bodyUndecl));
+
+        CHECK_FALSE(undeclChecker.check(*fnUndecl));
+        REQUIRE(undeclChecker.errorCount() == 1);
+        CHECK(undeclChecker.diagnostics()[0].message.find("missing") != std::string::npos);
+
+        ReturnChecker retChecker;
+        CHECK_FALSE(retChecker.check(*fnUndecl));
+        CHECK_FALSE(retChecker.hasErrors());
+        CHECK(retChecker.errorCount() == 0);
+    }
+
+    SECTION("Group E: Function AST traversal with mixed, multiple, and nested control-flow returns") {
+        SECTION("One valid return and one invalid return in same function") {
+            SymbolTable table;
+            populateSymbols(table);
+            ReturnChecker checker(table);
+
+            auto fn = std::make_unique<Function>("mixed", Type::getPointer(Type::getInt()));
+            fn->setIsDefinition(true);
+            auto body = std::make_unique<CompoundStmt>();
+            body->addStatement(parseReturn("return p;"));
+            body->addStatement(parseReturn("return *x;"));
+            fn->addBodyStatement(std::move(body));
+
+            CHECK_FALSE(checker.check(*fn));
+            REQUIRE(checker.errorCount() == 1);
+            CHECK(checker.diagnostics()[0].message.find("indirection requires pointer operand") != std::string::npos);
+        }
+
+        SECTION("Multiple invalid returns emit one error each without duplicates") {
+            SymbolTable table;
+            populateSymbols(table);
+            ReturnChecker checker(table);
+
+            auto fn = std::make_unique<Function>("multi_bad", Type::getPointer(Type::getInt()));
+            fn->setIsDefinition(true);
+            auto body = std::make_unique<CompoundStmt>();
+            body->addStatement(parseReturn("return *x;"));
+            body->addStatement(parseReturn("return arr[1.5];"));
+            fn->addBodyStatement(std::move(body));
+
+            CHECK_FALSE(checker.check(*fn));
+            REQUIRE(checker.errorCount() == 2);
+            CHECK(checker.diagnostics()[0].message.find("indirection requires pointer operand") != std::string::npos);
+            CHECK(checker.diagnostics()[1].message.find("array subscript is not an integer") != std::string::npos);
+        }
+
+        SECTION("Invalid return inside IfStmt and nested CompoundStmt") {
+            SymbolTable table;
+            populateSymbols(table);
+            ReturnChecker checker(table);
+
+            auto fn = std::make_unique<Function>("nested_if", Type::getPointer(Type::getInt()));
+            fn->setIsDefinition(true);
+            auto body = std::make_unique<CompoundStmt>();
+            auto thenBlock = std::make_unique<CompoundStmt>();
+            thenBlock->addStatement(parseReturn("return p + 1.5;"));
+            auto ifStmt = std::make_unique<IfStmt>(
+                std::make_unique<LiteralExpression>(LiteralKind::Integer, "1"),
+                std::move(thenBlock)
+            );
+            body->addStatement(std::move(ifStmt));
+            fn->addBodyStatement(std::move(body));
+
+            CHECK_FALSE(checker.check(*fn));
+            REQUIRE(checker.errorCount() == 1);
+            CHECK(checker.diagnostics()[0].message.find("invalid operands to binary operator '+'") != std::string::npos);
+        }
+    }
+
+    SECTION("Group F: Checker reuse and clear() contract") {
+        SymbolTable table;
+        populateSymbols(table);
+        ReturnChecker checker(table);
+        auto expectedPtr = Type::getPointer(Type::getInt());
+
+        auto bad1 = parseReturn("return *x;");
+        auto good1 = parseReturn("return p;");
+        auto bad2 = parseReturn("return arr[1.5];");
+        REQUIRE(bad1 != nullptr);
+        REQUIRE(good1 != nullptr);
+        REQUIRE(bad2 != nullptr);
+
+        CHECK_FALSE(checker.checkReturn(*bad1, *expectedPtr, "reuse"));
+        REQUIRE(checker.errorCount() == 1);
+
+        CHECK(checker.checkReturn(*good1, *expectedPtr, "reuse"));
+        REQUIRE(checker.errorCount() == 1);
+
+        CHECK_FALSE(checker.checkReturn(*bad2, *expectedPtr, "reuse"));
+        REQUIRE(checker.errorCount() == 2);
+
+        checker.clear();
+        CHECK_FALSE(checker.hasErrors());
+        CHECK(checker.errorCount() == 0);
+
+        // ReturnChecker::clear() clears m_table too, so repopulate before reuse
+        populateSymbols(table);
+        CHECK(checker.checkReturn(*good1, *expectedPtr, "reuse"));
+        CHECK_FALSE(checker.hasErrors());
+        CHECK(checker.errorCount() == 0);
+    }
+
+    SECTION("Group G: Related regression checks") {
+        SymbolTable table;
+        populateSymbols(table);
+        ReturnChecker checker(table);
+
+        SECTION("Pointer-to-pointer compatibility") {
+            auto ppType = Type::getPointer(Type::getPointer(Type::getInt()));
+            auto retOk = parseReturn("return pp;");
+            auto retBad = parseReturn("return p;");
+            REQUIRE(retOk != nullptr);
+            REQUIRE(retBad != nullptr);
+
+            CHECK(checker.checkReturn(*retOk, *ppType, "pp_ok"));
+            CHECK_FALSE(checker.hasErrors());
+
+            CHECK_FALSE(checker.checkReturn(*retBad, *ppType, "pp_bad"));
+            REQUIRE(checker.errorCount() == 1);
+        }
+
+        SECTION("Const qualification conversion passes while const-discard fails") {
+            auto constIntPtr = Type::getPointer(Type::getInt()->withConst(true));
+            auto intPtr = Type::getPointer(Type::getInt());
+
+            auto retFromNonConst = parseReturn("return p;");
+            auto retFromConst = parseReturn("return cp;");
+            REQUIRE(retFromNonConst != nullptr);
+            REQUIRE(retFromConst != nullptr);
+
+            CHECK(checker.checkReturn(*retFromNonConst, *constIntPtr, "add_const"));
+            CHECK_FALSE(checker.hasErrors());
+
+            CHECK_FALSE(checker.checkReturn(*retFromConst, *intPtr, "drop_const"));
+            REQUIRE(checker.errorCount() == 1);
+        }
+
+        SECTION("Missing return detection still works on Function definitions") {
+            auto fn = std::make_unique<Function>("no_ret", Type::getInt());
+            fn->setIsDefinition(true);
+            auto body = std::make_unique<CompoundStmt>();
+            body->addStatement(std::make_unique<VarDecl>(Type::getInt(), "v"));
+            fn->addBodyStatement(std::move(body));
+
+            CHECK_FALSE(checker.checkMissingReturn(*fn));
+            REQUIRE(checker.errorCount() == 1);
+        }
+
+        SECTION("CallChecker DEF-002 argument error propagation intact") {
+            SymbolTable callTable;
+            callTable.insert(Symbol::createVariable("x", Type::getInt()));
+            callTable.insert(Symbol::createFunction(
+                "foo", Type::getVoid(), {Type::getPointer(Type::getInt())}, false, ParameterListKind::Typed
+            ));
+            CallChecker callChecker(callTable);
+            Parser p = makeParser("foo(*x)");
+            auto callExpr = p.parseExpression();
+            REQUIRE(callExpr != nullptr);
+            CHECK_FALSE(callChecker.check(*callExpr));
+            REQUIRE(callChecker.errorCount() == 1);
+            CHECK(callChecker.diagnostics()[0].message.find("indirection requires pointer operand") != std::string::npos);
+        }
+
+        SECTION("TypeChecker DEF-001 malformed/nested pointer comparison does not crash") {
+            auto intPtr = Type::getPointer(Type::getInt());
+            auto intPtrPtr = Type::getPointer(Type::getPointer(Type::getInt()));
+            CHECK_FALSE(TypeChecker::isAssignable(*intPtr, *intPtrPtr));
+        }
     }
 }

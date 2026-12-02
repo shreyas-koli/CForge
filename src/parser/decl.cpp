@@ -7,7 +7,9 @@
 #include "ast/storage_class.h"
 #include "types/type.h"
 
+#include <cerrno>
 #include <cstdlib>
+#include <limits>
 #include <vector>
 
 // =============================================================================
@@ -483,8 +485,17 @@ std::unique_ptr<VarDecl> Parser::parseVarDecl() {
             }
 
             Token sizeTok = advance();
+            errno = 0;
             char* endPtr = nullptr;
-            unsigned long long parsedSize = std::strtoull(sizeTok.lexeme.c_str(), &endPtr, 0);
+            const unsigned long long parsedSize = std::strtoull(sizeTok.lexeme.c_str(), &endPtr, 0);
+            if (endPtr == sizeTok.lexeme.c_str() || *endPtr != '\0') {
+                error("Expected integer constant for array size");
+                return nullptr;
+            }
+            if (errno == ERANGE || parsedSize > std::numeric_limits<std::size_t>::max()) {
+                error("Array size exceeds maximum representable size");
+                return nullptr;
+            }
             if (parsedSize == 0) {
                 error("Array size must be greater than zero");
                 return nullptr;
@@ -509,7 +520,11 @@ std::unique_ptr<VarDecl> Parser::parseVarDecl() {
         // Construct nested ArrayType from innermost dimension outward so that
         // the outermost dimension (dims[0]) becomes the outermost ArrayType.
         for (auto it = dims.rbegin(); it != dims.rend(); ++it) {
-            type = std::make_shared<ArrayType>(std::move(type), *it);
+            type = Type::getArray(std::move(type), *it);
+            if (!type) {
+                error("Array size in bytes exceeds maximum representable size");
+                return nullptr;
+            }
         }
     }
 
@@ -550,8 +565,21 @@ std::unique_ptr<VarDecl> Parser::parseVarDecl() {
                 error("Only character arrays can be initialized with a string literal");
                 return nullptr;
             }
-            const std::size_t decodedLen = strLit->decodedString().size();
-            type = std::make_shared<ArrayType>(std::move(type), decodedLen + 1);
+            std::string decoded;
+            if (!strLit->tryDecodeString(decoded)) {
+                error("Invalid escape sequence in string literal");
+                return nullptr;
+            }
+            const std::size_t decodedLen = decoded.size();
+            if (decodedLen == std::numeric_limits<std::size_t>::max()) {
+                error("Array size in bytes exceeds maximum representable size");
+                return nullptr;
+            }
+            type = Type::getArray(std::move(type), decodedLen + 1);
+            if (!type) {
+                error("Array size in bytes exceeds maximum representable size");
+                return nullptr;
+            }
         } else if (type && type->isArray()) {
             const auto* strLit = dynamic_cast<const LiteralExpression*>(initializer.get());
             const auto* arrType = static_cast<const ArrayType*>(type.get());
@@ -560,7 +588,12 @@ std::unique_ptr<VarDecl> Parser::parseVarDecl() {
                 return nullptr;
             }
             if (arrType->elementType() && arrType->elementType()->isChar()) {
-                const std::size_t decodedLen = strLit->decodedString().size();
+                std::string decoded;
+                if (!strLit->tryDecodeString(decoded)) {
+                    error("Invalid escape sequence in string literal");
+                    return nullptr;
+                }
+                const std::size_t decodedLen = decoded.size();
                 if (arrType->arraySize() < decodedLen) {
                     error("Initializer-string for char array is too long");
                     return nullptr;

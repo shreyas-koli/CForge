@@ -154,6 +154,9 @@ public:
     std::size_t length() const noexcept { return m_size; }
 
     // Total byte size (element size * dimension)
+    // trySizeInBytes checks validity and overflow; sizeInBytes()/size() return 0 on failure.
+    bool trySizeInBytes(std::size_t& outSize) const noexcept;
+    bool hasValidSize() const noexcept;
     std::size_t sizeInBytes() const noexcept;
     std::size_t size() const override;
 

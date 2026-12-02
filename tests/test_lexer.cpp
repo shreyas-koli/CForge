@@ -2,8 +2,13 @@
 // The runner entry point is defined in tests/test_main.cpp.
 #include <catch2/catch.hpp>
 
+#include "ast/literal_expression.h"
+#include "ast/var_decl.h"
 #include "lexer/lexer.h"
 #include "lexer/token.h"
+#include "parser/parser.h"
+#include "semantic/type_checker.h"
+#include "types/type.h"
 
 #include <string>
 #include <vector>
@@ -675,29 +680,44 @@ static void requireNotError(const Token& t) {
 // =============================================================================
 
 TEST_CASE("decodeEscape: \\n -> newline", "[lexer][escape]") {
-    CHECK(decodeEscape('n') == '\n');
+    char ch = '\0';
+    REQUIRE(decodeEscape('n', ch));
+    CHECK(ch == '\n');
 }
 TEST_CASE("decodeEscape: \\t -> tab", "[lexer][escape]") {
-    CHECK(decodeEscape('t') == '\t');
+    char ch = '\0';
+    REQUIRE(decodeEscape('t', ch));
+    CHECK(ch == '\t');
 }
 TEST_CASE("decodeEscape: \\\\ -> backslash", "[lexer][escape]") {
-    CHECK(decodeEscape('\\') == '\\');
+    char ch = '\0';
+    REQUIRE(decodeEscape('\\', ch));
+    CHECK(ch == '\\');
 }
 TEST_CASE("decodeEscape: \\' -> single quote", "[lexer][escape]") {
-    CHECK(decodeEscape('\'') == '\'');
+    char ch = '\0';
+    REQUIRE(decodeEscape('\'', ch));
+    CHECK(ch == '\'');
 }
 TEST_CASE("decodeEscape: \\\" -> double quote", "[lexer][escape]") {
-    CHECK(decodeEscape('"') == '"');
+    char ch = '\0';
+    REQUIRE(decodeEscape('"', ch));
+    CHECK(ch == '"');
 }
 TEST_CASE("decodeEscape: \\0 -> null", "[lexer][escape]") {
-    CHECK(decodeEscape('0') == '\0');
+    char ch = 'x';
+    REQUIRE(decodeEscape('0', ch));
+    CHECK(ch == '\0');
 }
 TEST_CASE("decodeEscape: \\r -> carriage return", "[lexer][escape]") {
-    CHECK(decodeEscape('r') == '\r');
+    char ch = '\0';
+    REQUIRE(decodeEscape('r', ch));
+    CHECK(ch == '\r');
 }
-TEST_CASE("decodeEscape: unknown escape returns \\0", "[lexer][escape]") {
-    CHECK(decodeEscape('q') == '\0');
-    CHECK(decodeEscape('z') == '\0');
+TEST_CASE("decodeEscape: unknown escape fails cleanly", "[lexer][escape]") {
+    char ch = 'x';
+    CHECK_FALSE(decodeEscape('q', ch));
+    CHECK_FALSE(decodeEscape('z', ch));
 }
 
 // =============================================================================
@@ -1627,5 +1647,334 @@ TEST_CASE("Integrated locations and edge cases remain stable", "[lexer][integrat
     CHECK(isLexerError(lex("'x")[0]));
     CHECK(isLexerError(lex("''")[0]));
     CHECK(isLexerError(lex("/* unterminated")[0]));
+}
+
+// =============================================================================
+// DEF-005 REGRESSION TESTS — Escape Sequence Validation & NUL Distinction
+// =============================================================================
+TEST_CASE("Lexer: DEF-005 rejects unsupported escapes while preserving supported escapes", "[lexer][escape][def005]") {
+    auto decodeBytes = [](const std::string& lexeme) -> std::vector<unsigned char> {
+        LiteralExpression lit(LiteralKind::String, lexeme);
+        std::string decoded;
+        REQUIRE(lit.tryDecodeString(decoded));
+        std::vector<unsigned char> bytes;
+        bytes.reserve(decoded.size());
+        for (char c : decoded) {
+            bytes.push_back(static_cast<unsigned char>(c));
+        }
+        return bytes;
+    };
+
+    SECTION("Group A: Existing supported escape sequences in string and char literals") {
+        struct SupportedStrCase {
+            const char* src;
+            unsigned char expectedByte;
+        };
+        const SupportedStrCase strCases[] = {
+            {"\"\\n\"", static_cast<unsigned char>('\n')},
+            {"\"\\t\"", static_cast<unsigned char>('\t')},
+            {"\"\\\\\"", static_cast<unsigned char>('\\')},
+            {"\"\\\"\"", static_cast<unsigned char>('"')},
+            {"\"\\0\"", 0},
+            {"\"\\r\"", static_cast<unsigned char>('\r')},
+            {"\"\\'\"", static_cast<unsigned char>('\'')},
+        };
+        for (const auto& tc : strCases) {
+            INFO("String literal: " << tc.src);
+            auto toks = lex(tc.src);
+            REQUIRE(toks.size() == 2);
+            CHECK(toks[0].type == TokenType::String);
+            CHECK_FALSE(isLexerError(toks[0]));
+            CHECK(toks[0].lexeme == tc.src);
+            CHECK(decodeBytes(toks[0].lexeme) == std::vector<unsigned char>{tc.expectedByte});
+        }
+
+        struct SupportedCharCase {
+            const char* src;
+            char escapedChar;
+            char expectedVal;
+        };
+        const SupportedCharCase charCases[] = {
+            {"'\\n'", 'n', '\n'},
+            {"'\\t'", 't', '\t'},
+            {"'\\\\'", '\\', '\\'},
+            {"'\\''", '\'', '\''},
+            {"'\\\"'", '"', '"'},
+            {"'\\0'", '0', '\0'},
+            {"'\\r'", 'r', '\r'},
+        };
+        for (const auto& tc : charCases) {
+            INFO("Char literal: " << tc.src);
+            auto toks = lex(tc.src);
+            REQUIRE(toks.size() == 2);
+            CHECK(toks[0].type == TokenType::Char);
+            CHECK_FALSE(isLexerError(toks[0]));
+            CHECK(toks[0].lexeme == tc.src);
+            char out = 'X';
+            REQUIRE(decodeEscape(tc.escapedChar, out));
+            CHECK(out == tc.expectedVal);
+        }
+    }
+
+    SECTION("Group B: Unsupported and invalid escape sequences are rejected cleanly") {
+        struct UnsupportedCase {
+            const char* src;
+            const char* expectedSubstring;
+        };
+        const UnsupportedCase badCases[] = {
+            {"\"\\q\"", "invalid escape sequence '\\q'"},
+            {"\"a\\qb\"", "invalid escape sequence '\\q'"},
+            {"\"\\x41\"", "unsupported hexadecimal escape sequence '\\x'"},
+            {"\"\\101\"", "unsupported octal escape sequence '\\1'"},
+            {"\"\\a\"", "unsupported escape sequence '\\a'"},
+            {"\"\\b\"", "unsupported escape sequence '\\b'"},
+            {"\"\\f\"", "unsupported escape sequence '\\f'"},
+            {"\"\\v\"", "unsupported escape sequence '\\v'"},
+            {"\"\\?\"", "unsupported escape sequence '\\?'"},
+            {"'\\q'", "invalid escape sequence '\\q'"},
+            {"'\\x41'", "unsupported hexadecimal escape sequence '\\x'"},
+            {"'\\101'", "unsupported octal escape sequence '\\1'"},
+        };
+
+        for (const auto& tc : badCases) {
+            INFO("Input: " << tc.src);
+            auto toks = lex(tc.src);
+            REQUIRE(toks.size() == 2);
+            CHECK(toks[0].type == TokenType::Punctuation);
+            CHECK(toks[0].type != TokenType::String);
+            CHECK(toks[0].type != TokenType::Char);
+            CHECK(isLexerError(toks[0]));
+            CHECK(toks[0].lexeme.find(tc.expectedSubstring) != std::string::npos);
+            CHECK(toks[1].type == TokenType::Eof);
+        }
+
+        // Direct LiteralExpression decoding refuses unsupported escapes without NUL fallback
+        for (const char* rawLexeme : {"\"\\q\"", "\"a\\qb\"", "\"\\x41\"", "\"\\101\""}) {
+            LiteralExpression lit(LiteralKind::String, rawLexeme);
+            std::string decoded = "sentinel";
+            CHECK_FALSE(lit.tryDecodeString(decoded));
+            CHECK(decoded.empty());
+            CHECK(lit.decodedString().empty());
+        }
+    }
+
+    SECTION("Group C: Legitimate NUL and embedded NUL bytes remain preserved") {
+        struct EmbeddedNulCase {
+            const char* src;
+            std::vector<unsigned char> expected;
+        };
+        const EmbeddedNulCase nulCases[] = {
+            {"\"\\0\"", {0}},
+            {"\"a\\0b\"", {97, 0, 98}},
+            {"\"\\0\\0\"", {0, 0}},
+            {"\"\\0abc\"", {0, 97, 98, 99}},
+            {"\"abc\\0\"", {97, 98, 99, 0}},
+        };
+
+        for (const auto& tc : nulCases) {
+            INFO("Input: " << tc.src);
+            Token t = lexFirst(tc.src);
+            REQUIRE(t.type == TokenType::String);
+            CHECK_FALSE(isLexerError(t));
+            CHECK(decodeBytes(t.lexeme) == tc.expected);
+        }
+
+        // Day 62 character array declaration with embedded NUL yields char[4]
+        Lexer lexDecl("char value[] = \"a\\0b\";");
+        auto declToks = lexDecl.tokenize();
+        for (const auto& t : declToks) {
+            CHECK_FALSE(isLexerError(t));
+        }
+        Parser parser(declToks);
+        auto decl = parser.parseVarDecl();
+        REQUIRE(decl != nullptr);
+        CHECK_FALSE(parser.hasError());
+        CHECK(decl->type()->toString() == "char[4]");
+
+        // Multi-digit octal sequences starting with \0 (e.g. \00, \012) are rejected
+        // rather than silently decoded as NUL followed by ordinary digits.
+        for (const char* octalSrc : {"\"\\00\"", "\"\\012\"", "'\\00'", "'\\012'"}) {
+            INFO("Multi-digit zero-octal input: " << octalSrc);
+            auto toks = lex(octalSrc);
+            REQUIRE(toks.size() == 2);
+            CHECK(toks[0].type == TokenType::Punctuation);
+            CHECK(isLexerError(toks[0]));
+            CHECK(toks[0].lexeme.find("unsupported octal escape sequence") != std::string::npos);
+            CHECK(toks[1].type == TokenType::Eof);
+        }
+        {
+            LiteralExpression lit00(LiteralKind::String, "\"\\00\"");
+            LiteralExpression lit012(LiteralKind::String, "\"\\012\"");
+            std::string tmp;
+            CHECK_FALSE(lit00.tryDecodeString(tmp));
+            CHECK_FALSE(lit012.tryDecodeString(tmp));
+            CHECK(lit00.decodedString().empty());
+            CHECK(lit012.decodedString().empty());
+        }
+    }
+
+    SECTION("Group D: Double-decoding protection for escaped backslashes and quotes") {
+        CHECK(decodeBytes("\"\\\\n\"") == std::vector<unsigned char>{92, 110});
+        CHECK(decodeBytes("\"\\\\0\"") == std::vector<unsigned char>{92, 48});
+        CHECK(decodeBytes("\"\\\\q\"") == std::vector<unsigned char>{92, 113});
+        CHECK(decodeBytes("\"\\\\\\\\\"") == std::vector<unsigned char>{92, 92});
+        CHECK(decodeBytes("\"\\\\\\\"q\"") == std::vector<unsigned char>{92, 34, 113});
+        CHECK(decodeBytes("\"\\\\na\\t\\\\\\\\\\0b\"") ==
+              std::vector<unsigned char>{92, 110, 97, 9, 92, 92, 0, 98});
+    }
+
+    SECTION("Group E: Malformed literal safety, locations, and recovery") {
+        // Trailing backslash at EOF / newline never reads past end of source
+        for (const char* malformed : {"\"trailing\\", "\"unterminated\\q", "'trailing\\", "'\\", "'a", "''", "'\\q", "'\\q\\'"}) {
+            INFO("Malformed input: " << malformed);
+            auto toks = lex(malformed);
+            REQUIRE(toks.size() >= 2);
+            CHECK(isLexerError(toks[0]));
+            CHECK(toks.back().type == TokenType::Eof);
+        }
+
+        // Raw newline right after backslash in string literal is unterminated string
+        auto rawNewlineStr = lex("\"abc\\\ndef\"");
+        REQUIRE(rawNewlineStr.size() >= 2);
+        CHECK(isLexerError(rawNewlineStr[0]));
+        CHECK(rawNewlineStr[0].lexeme == "<error: unterminated string>");
+
+        // Positioned error retains starting quote line and column
+        auto located = lex("\n  \"a\\qb\"");
+        REQUIRE(located.size() == 2);
+        CHECK(isLexerError(located[0]));
+        CHECK(located[0].line == 2);
+        CHECK(located[0].column == 3);
+
+        // Clean recovery after closed string or char with invalid escape (including escaped quotes inside literal)
+        for (const char* recoverSrc : {"\"a\\qb\" int x = 1;", "\"a\\q \\\"ok\\\"\" int x = 1;", "'\\q' int x = 1;", "'\\x41' int x = 1;"}) {
+            INFO("Recovery input: " << recoverSrc);
+            auto toks = lex(recoverSrc);
+            REQUIRE(toks.size() == 7);
+            CHECK(isLexerError(toks[0]));
+            CHECK(toks[1].type == TokenType::Keyword);
+            CHECK(toks[1].lexeme == "int");
+            CHECK(toks[2].type == TokenType::Identifier);
+            CHECK(toks[2].lexeme == "x");
+            CHECK(toks[3].type == TokenType::Operator);
+            CHECK(toks[3].lexeme == "=");
+            CHECK(toks[4].type == TokenType::Integer);
+            CHECK(toks[4].lexeme == "1");
+            CHECK(toks[5].type == TokenType::Punctuation);
+            CHECK(toks[5].lexeme == ";");
+            CHECK(toks[6].type == TokenType::Eof);
+        }
+    }
+
+    SECTION("Group F: Day 62 character-array regression and invalid escape rejection") {
+        struct ValidDeclCase {
+            const char* src;
+            std::size_t expectedDim;
+            bool expectConst;
+            bool expectVolatile;
+        };
+        const ValidDeclCase validCases[] = {
+            {"char name[] = \"Hello\";", 6, false, false},
+            {"char empty[] = \"\";", 1, false, false},
+            {"char exact[5] = \"Hello\";", 5, false, false},
+            {"char terminated[6] = \"Hello\";", 6, false, false},
+            {"char larger[10] = \"Hello\";", 10, false, false},
+            {"const char text[] = \"Hello\";", 6, true, false},
+            {"volatile char buffer[] = \"Hello\";", 6, false, true},
+            {"char a[] = \"a\\nb\";", 4, false, false},
+            {"char b[] = \"\\t\";", 2, false, false},
+            {"char c[] = \"\\\\\";", 2, false, false},
+            {"char d[] = \"\\\"\";", 2, false, false},
+            {"char e[] = \"\\0\";", 2, false, false},
+            {"char f[] = \"a\\0b\";", 4, false, false},
+        };
+
+        for (const auto& tc : validCases) {
+            INFO("Valid Day 62 decl: " << tc.src);
+            auto toks = lex(tc.src);
+            for (const auto& t : toks) {
+                CHECK_FALSE(isLexerError(t));
+            }
+            Parser p(toks);
+            auto decl = p.parseVarDecl();
+            REQUIRE(decl != nullptr);
+            CHECK_FALSE(p.hasError());
+            const auto* arr = dynamic_cast<const ArrayType*>(decl->type());
+            REQUIRE(arr != nullptr);
+            CHECK(arr->arraySize() == tc.expectedDim);
+            CHECK(arr->hasValidSize());
+            CHECK(arr->sizeInBytes() == tc.expectedDim);
+            CHECK(arr->elementType()->isChar());
+            CHECK(arr->elementType()->isConst() == tc.expectConst);
+            CHECK(arr->elementType()->isVolatile() == tc.expectVolatile);
+
+            TypeChecker tcChecker;
+            CHECK(tcChecker.check(*decl));
+            CHECK_FALSE(tcChecker.hasErrors());
+        }
+
+        // Unsupported escape string initializer cannot silently yield valid char array
+        for (const char* badInit : {"char bad[] = \"\\q\";", "char hex[] = \"\\x41\";"}) {
+            INFO("Invalid escape decl: " << badInit);
+            auto toks = lex(badInit);
+            bool anyLexErr = false;
+            for (const auto& t : toks) {
+                if (isLexerError(t)) {
+                    anyLexErr = true;
+                }
+            }
+            CHECK(anyLexErr);
+            Parser p(toks);
+            CHECK(p.parseVarDecl() == nullptr);
+            CHECK(p.hasError());
+        }
+
+        // Defense-in-depth on direct AST bypass into TypeChecker
+        auto directBad = std::make_unique<VarDecl>(
+            Type::getArray(Type::getChar(), 2),
+            "bad",
+            std::make_unique<LiteralExpression>(LiteralKind::String, "\"\\q\""));
+        TypeChecker directTc;
+        CHECK_FALSE(directTc.check(*directBad));
+        REQUIRE(directTc.errorCount() == 1);
+        CHECK(directTc.diagnostics()[0].message.find("invalid escape sequence") != std::string::npos);
+    }
+
+    SECTION("Group G: DEF-003 semantic diagnostics remain unchanged for valid strings") {
+        for (const char* exprSrc : {"\"hello\"[0]", "\"hello\" + 1"}) {
+            Parser p(lex(exprSrc));
+            auto expr = p.parseExpression();
+            REQUIRE(expr != nullptr);
+            TypeChecker tc;
+            CHECK(tc.inferType(*expr) == nullptr);
+            REQUIRE(tc.errorCount() == 1);
+            CHECK(tc.diagnostics()[0].message.find("general string-literal expressions are not supported") != std::string::npos);
+        }
+
+        Parser pDecl(lex("char ch = \"hello\"[0];"));
+        auto decl = pDecl.parseVarDecl();
+        REQUIRE(decl != nullptr);
+        TypeChecker tcDecl;
+        CHECK_FALSE(tcDecl.check(*decl));
+        REQUIRE(tcDecl.errorCount() == 1);
+        CHECK(tcDecl.diagnostics()[0].message.find("general string-literal expressions are not supported") != std::string::npos);
+
+        // Unsupported escape inside general expression is caught at lexer boundary
+        auto badExprToks = lex("\"a\\q\"[0]");
+        REQUIRE(badExprToks.size() >= 2);
+        CHECK(isLexerError(badExprToks[0]));
+        Parser pBad(badExprToks);
+        CHECK(pBad.parseExpression() == nullptr);
+    }
+
+    SECTION("Group H: Unrelated lexer tokenization remains intact") {
+        auto toks = lex("  char c = 'a'; string s = \"hi\"; int n = 42; float f = 1.5; /* c */ n + 1;");
+        for (const auto& t : toks) {
+            CHECK_FALSE(isLexerError(t));
+        }
+        CHECK(toks[0].line == 1);
+        CHECK(toks[0].column == 3);
+        CHECK(toks.back().type == TokenType::Eof);
+    }
 }
 

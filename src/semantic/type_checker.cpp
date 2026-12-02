@@ -68,10 +68,55 @@ std::shared_ptr<Type> TypeChecker::commonType(const std::shared_ptr<Type>& t1,
     return commonType(*t1, *t2);
 }
 
+static bool isValidPointeeType(const Type* type) {
+    while (type) {
+        if (type->isUnknown()) {
+            return false;
+        }
+        if (type->isArray()) {
+            const auto* arr = dynamic_cast<const ArrayType*>(type);
+            if (!arr || !arr->hasValidSize()) {
+                return false;
+            }
+            // hasValidSize() recursively validates all contiguous nested ArrayType
+            // dimensions; advance directly to the non-array element type so deeper
+            // pointer levels (e.g. arrays of pointers) are still checked without
+            // redundant O(D^2) size recalculation.
+            type = arr->elementType();
+            while (type && type->isArray()) {
+                const auto* innerArr = dynamic_cast<const ArrayType*>(type);
+                if (!innerArr) {
+                    return false;
+                }
+                type = innerArr->elementType();
+            }
+            continue;
+        }
+        if (type->isPointer()) {
+            const auto* ptr = dynamic_cast<const PointerType*>(type);
+            if (!ptr || !ptr->pointeeType()) {
+                return false;
+            }
+            type = ptr->pointeeType();
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+static std::shared_ptr<Type> stripTopLevelQualifiers(const Type& type) {
+    auto withoutConst = type.withConst(false);
+    if (!withoutConst) {
+        return nullptr;
+    }
+    return withoutConst->withVolatile(false);
+}
+
 static bool isPointerAssignable(const PointerType& source, const PointerType& destination) {
     const Type* srcPointee = source.pointeeType();
     const Type* dstPointee = destination.pointeeType();
-    if (!srcPointee || !dstPointee) {
+    if (!isValidPointeeType(srcPointee) || !isValidPointeeType(dstPointee)) {
         return false;
     }
 
@@ -93,8 +138,8 @@ static bool isPointerAssignable(const PointerType& source, const PointerType& de
     // is invalid), while the immediate pointee may gain const/volatile qualifiers.
     if (srcPointee->isConst() != dstPointee->isConst() ||
         srcPointee->isVolatile() != dstPointee->isVolatile()) {
-        auto normalizedSrc = srcPointee->withConst(false)->withVolatile(false);
-        auto normalizedDst = dstPointee->withConst(false)->withVolatile(false);
+        auto normalizedSrc = stripTopLevelQualifiers(*srcPointee);
+        auto normalizedDst = stripTopLevelQualifiers(*dstPointee);
         return normalizedSrc && normalizedDst && normalizedSrc->equals(*normalizedDst);
     }
 
@@ -117,7 +162,7 @@ static std::shared_ptr<Type> decayArrayType(const std::shared_ptr<Type>& type) {
         return type;
     }
     const auto* arr = dynamic_cast<const ArrayType*>(type.get());
-    if (!arr || !arr->elementTypeShared()) {
+    if (!arr || !arr->elementTypeShared() || !isValidPointeeType(arr)) {
         return nullptr;
     }
     return Type::getPointer(arr->elementTypeShared());
@@ -150,7 +195,7 @@ bool TypeChecker::isAssignable(const Type& source, const Type& destination) {
         // Expression-level array-to-pointer decay in assignment/initialization contexts
         if (source.isArray()) {
             const auto* srcArr = dynamic_cast<const ArrayType*>(&source);
-            if (!srcArr || !srcArr->elementTypeShared()) {
+            if (!srcArr || !srcArr->hasValidSize() || !srcArr->elementTypeShared()) {
                 return false;
             }
             PointerType decayedSrc(srcArr->elementTypeShared());
@@ -244,7 +289,10 @@ std::shared_ptr<Type> TypeChecker::inferLiteral(const LiteralExpression& lit) {
         }
 
         case LiteralKind::String:
-            // CForge does not currently support pointer or string types
+            // Character-array string initialization is handled in checkVarDecl/checkVariableDeclaration.
+            // General string-literal expressions remain outside the current CForge subset.
+            reportError("general string-literal expressions are not supported by the current CForge subset",
+                        lit.location());
             return nullptr;
 
         default:
@@ -888,7 +936,11 @@ static std::string checkStringArrayInitializer(const Type* targetType,
         return "incompatible types in initialization (cannot initialize '" +
                targetType->toString() + "' with string literal)";
     }
-    const std::size_t decodedLen = lit.decodedString().size();
+    std::string decoded;
+    if (!lit.tryDecodeString(decoded)) {
+        return "invalid escape sequence in string literal";
+    }
+    const std::size_t decodedLen = decoded.size();
     if (arrType->arraySize() < decodedLen) {
         return "initializer-string for array of 'char' is too long (array size " +
                std::to_string(arrType->arraySize()) + ", requires at least " +

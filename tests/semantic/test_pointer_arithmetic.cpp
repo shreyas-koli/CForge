@@ -217,3 +217,55 @@ TEST_CASE("PointerArith: Interaction with dereference and assignment", "[semanti
         CHECK(c2.hasErrors());
     }
 }
+
+TEST_CASE("PointerArith: DEF-006 Rejection diagnostics and source locations", "[semantic][type_check][pointer_arith][def006]") {
+    SymbolTable table;
+    table.insert(Symbol::createVariable("p", Type::getPointer(Type::getInt())));
+    table.insert(Symbol::createVariable("q", Type::getPointer(Type::getInt())));
+
+    SECTION("Valid p + 1, 1 + p, and p - 1 remain accepted") {
+        TypeChecker tc(table);
+        for (const char* validSrc : {"p + 1", "1 + p", "p - 1"}) {
+            auto res = tc.inferType(*makeParser(validSrc).parseExpression());
+            REQUIRE(res != nullptr);
+            CHECK(res->toString() == "int*");
+        }
+        CHECK_FALSE(tc.hasErrors());
+    }
+
+    SECTION("Invalid pointer arithmetic cases fail with accurate diagnostics and source locations") {
+        struct BadArithCase {
+            const char* src;
+            int expectedLine;
+            int expectedCol;
+            const char* expectedSubstring;
+        };
+        // BinaryExpr diagnostics use the left-hand expression's start location in CForge
+        const BadArithCase cases[] = {
+            {"\n  p + 1.5", 2, 3, "invalid operands to binary operator '+'"},
+            {"\n  p - 1.5", 2, 3, "invalid operands to binary operator '-'"},
+            {"p + q", 1, 1, "invalid operands to binary operator '+'"},
+            {"p * 2", 1, 1, "invalid operands to binary operator '*'"},
+            {"p / 2", 1, 1, "invalid operands to binary operator '/'"},
+            {"2 - p", 1, 1, "invalid operands to binary operator '-'"},
+        };
+
+        for (const auto& tc : cases) {
+            INFO("Invalid expr: " << tc.src);
+            Parser parser = makeParser(tc.src);
+            auto expr = parser.parseExpression();
+            REQUIRE(expr != nullptr);
+            CHECK_FALSE(parser.hasError());
+
+            TypeChecker checker(table);
+            CHECK(checker.inferType(*expr) == nullptr);
+            CHECK(checker.hasErrors());
+            REQUIRE(checker.errorCount() == 1);
+            const auto& diag = checker.diagnostics()[0];
+            CHECK(diag.severity == DiagnosticSeverity::Error);
+            CHECK(diag.message.find(tc.expectedSubstring) != std::string::npos);
+            CHECK(diag.location.line == tc.expectedLine);
+            CHECK(diag.location.column == tc.expectedCol);
+        }
+    }
+}

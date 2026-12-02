@@ -874,3 +874,222 @@ TEST_CASE("CallCheck: Integration Review - Diagnostic ownership between checkers
         CHECK(combined[0].message.find("use of undeclared identifier 'unknown_arg'") != std::string::npos);
     }
 }
+
+// =============================================================================
+// DEF-002 REGRESSION TESTS — CallChecker Argument Diagnostic Propagation
+// =============================================================================
+
+TEST_CASE("CallCheck: DEF-002 - Propagates argument inference errors without losing diagnostics", "[semantic][call_check][def002]") {
+    SymbolTable table;
+    table.insert(Symbol::createVariable("x", Type::getInt()));
+    table.insert(Symbol::createVariable("arr", Type::getArray(Type::getInt(), 5)));
+    table.insert(Symbol::createVariable("p", Type::getPointer(Type::getInt())));
+    table.insert(Symbol::createVariable("fp", Type::getPointer(Type::getFloat())));
+    table.insert(Symbol::createFunction(
+        "takeIntPtr",
+        Type::getVoid(),
+        {Type::getPointer(Type::getInt())},
+        false,
+        ParameterListKind::Typed
+    ));
+    table.insert(Symbol::createFunction(
+        "takeTwoIntPtrs",
+        Type::getVoid(),
+        {Type::getPointer(Type::getInt()), Type::getPointer(Type::getInt())},
+        false,
+        ParameterListKind::Typed
+    ));
+    table.insert(Symbol::createFunction(
+        "getIntPtr",
+        Type::getPointer(Type::getInt()),
+        {Type::getPointer(Type::getInt())},
+        false,
+        ParameterListKind::Typed
+    ));
+
+    SECTION("Group A: Invalid argument expressions fail CallChecker with preserved diagnostic and location") {
+        struct InvalidArgCase {
+            const char* expr;
+            const char* expectedSubstring;
+            int expectedCol;
+        };
+
+        for (const auto& tc : {
+            InvalidArgCase{"takeIntPtr(*x)", "indirection requires pointer operand", 12},
+            InvalidArgCase{"takeIntPtr(arr[1.5])", "array subscript is not an integer", 12},
+            InvalidArgCase{"takeIntPtr(p + 1.5)", "invalid operands to binary operator '+'", 12},
+            InvalidArgCase{"takeIntPtr(*arr)", "indirection requires pointer operand", 12},
+        }) {
+            DYNAMIC_SECTION("Expression: " << tc.expr) {
+                Parser parser = makeParser(tc.expr);
+                auto expr = parser.parseExpression();
+                REQUIRE(expr != nullptr);
+
+                CallChecker checker(table);
+                CHECK_FALSE(checker.check(*expr));
+                CHECK(checker.hasErrors());
+                REQUIRE(checker.errorCount() == 1);
+                CHECK(checker.diagnostics()[0].message.find(tc.expectedSubstring) != std::string::npos);
+                CHECK(checker.diagnostics()[0].message.find("incompatible type for argument") == std::string::npos);
+                CHECK(checker.diagnostics()[0].location.line == 1);
+                CHECK(checker.diagnostics()[0].location.column == tc.expectedCol);
+            }
+        }
+    }
+
+    SECTION("Group B: Valid pointer and decayed array arguments remain accepted") {
+        for (const char* validCall : {
+            "takeIntPtr(p)",
+            "takeIntPtr(&x)",
+            "takeIntPtr(arr)",
+            "takeIntPtr(p + 1)",
+        }) {
+            DYNAMIC_SECTION("Valid call: " << validCall) {
+                Parser parser = makeParser(validCall);
+                auto expr = parser.parseExpression();
+                REQUIRE(expr != nullptr);
+
+                CallChecker checker(table);
+                CHECK(checker.check(*expr));
+                CHECK_FALSE(checker.hasErrors());
+                CHECK(checker.errorCount() == 0);
+            }
+        }
+    }
+
+    SECTION("Group C: Ordinary incompatible pointer argument preserves mismatch diagnostic") {
+        Parser parser = makeParser("takeIntPtr(fp)");
+        auto expr = parser.parseExpression();
+        REQUIRE(expr != nullptr);
+
+        CallChecker checker(table);
+        CHECK_FALSE(checker.check(*expr));
+        REQUIRE(checker.errorCount() == 1);
+        CHECK(checker.diagnostics()[0].message.find("incompatible type for argument 1 of 'takeIntPtr'") != std::string::npos);
+        CHECK(checker.diagnostics()[0].message.find("cannot convert 'float*' to 'int*'") != std::string::npos);
+    }
+
+    SECTION("Group D: Undeclared identifier in argument still avoids duplicate diagnostic in CallChecker") {
+        Parser parser = makeParser("takeIntPtr(missing)");
+        auto expr = parser.parseExpression();
+        REQUIRE(expr != nullptr);
+
+        UndeclaredChecker undeclaredChecker(table);
+        CHECK_FALSE(undeclaredChecker.check(*expr));
+        REQUIRE(undeclaredChecker.errorCount() == 1);
+        CHECK(undeclaredChecker.diagnostics()[0].identifier == "missing");
+
+        CallChecker callChecker(table);
+        CHECK(callChecker.check(*expr));
+        CHECK_FALSE(callChecker.hasErrors());
+        CHECK(callChecker.errorCount() == 0);
+    }
+
+    SECTION("Group E: Multiple invalid arguments and nested calls with invalid expressions") {
+        {
+            CallChecker checker(table);
+            auto e1 = makeParser("takeTwoIntPtrs(*x, p)").parseExpression();
+            CHECK_FALSE(checker.check(*e1));
+            REQUIRE(checker.errorCount() == 1);
+            CHECK(checker.diagnostics()[0].message.find("indirection requires pointer operand") != std::string::npos);
+        }
+        {
+            CallChecker checker(table);
+            auto e2 = makeParser("takeTwoIntPtrs(p, arr[1.5])").parseExpression();
+            CHECK_FALSE(checker.check(*e2));
+            REQUIRE(checker.errorCount() == 1);
+            CHECK(checker.diagnostics()[0].message.find("array subscript is not an integer") != std::string::npos);
+        }
+        {
+            CallChecker checker(table);
+            auto e3 = makeParser("takeTwoIntPtrs(*x, arr[1.5])").parseExpression();
+            CHECK_FALSE(checker.check(*e3));
+            REQUIRE(checker.errorCount() == 2);
+            CHECK(checker.diagnostics()[0].message.find("indirection requires pointer operand") != std::string::npos);
+            CHECK(checker.diagnostics()[1].message.find("array subscript is not an integer") != std::string::npos);
+        }
+        {
+            CallChecker checker(table);
+            auto eNested = makeParser("takeIntPtr(getIntPtr(*x))").parseExpression();
+            CHECK_FALSE(checker.check(*eNested));
+            REQUIRE(checker.errorCount() == 1);
+            CHECK(checker.diagnostics()[0].message.find("indirection requires pointer operand") != std::string::npos);
+        }
+    }
+
+    SECTION("Group F: Reusing CallChecker across invalid, valid, and invalid calls without stale duplication") {
+        SymbolTable lifecycleTable;
+        lifecycleTable.insert(Symbol::createVariable("x", Type::getInt()));
+        lifecycleTable.insert(Symbol::createVariable("arr", Type::getArray(Type::getInt(), 5)));
+        lifecycleTable.insert(Symbol::createFunction(
+            "takeIntPtr",
+            Type::getVoid(),
+            {Type::getPointer(Type::getInt())},
+            false,
+            ParameterListKind::Typed
+        ));
+
+        CallChecker checker(lifecycleTable);
+
+        auto bad1 = makeParser("takeIntPtr(*x)").parseExpression();
+        CHECK_FALSE(checker.check(*bad1));
+        REQUIRE(checker.errorCount() == 1);
+
+        // Subsequent independent valid call still succeeds and adds no stale diagnostics
+        auto good = makeParser("takeIntPtr(arr)").parseExpression();
+        CHECK(checker.check(*good));
+        REQUIRE(checker.errorCount() == 1);
+
+        // Next invalid call appends only its own diagnostic
+        auto bad2 = makeParser("takeIntPtr(arr[1.5])").parseExpression();
+        CHECK_FALSE(checker.check(*bad2));
+        REQUIRE(checker.errorCount() == 2);
+        CHECK(checker.diagnostics()[0].message.find("indirection requires pointer operand") != std::string::npos);
+        CHECK(checker.diagnostics()[1].message.find("array subscript is not an integer") != std::string::npos);
+
+        // clear() resets diagnostics and symbol table per checker contract; re-populating allows clean reuse
+        checker.clear();
+        CHECK_FALSE(checker.hasErrors());
+        CHECK(checker.errorCount() == 0);
+        lifecycleTable.insert(Symbol::createVariable("arr", Type::getArray(Type::getInt(), 5)));
+        lifecycleTable.insert(Symbol::createFunction(
+            "takeIntPtr",
+            Type::getVoid(),
+            {Type::getPointer(Type::getInt())},
+            false,
+            ParameterListKind::Typed
+        ));
+        CHECK(checker.check(*good));
+        CHECK_FALSE(checker.hasErrors());
+    }
+
+    SECTION("Group G: Existing arity, primitive conversion, qualifier, and return regression checks remain intact") {
+        SymbolTable regTable;
+        regTable.insert(Symbol::createVariable("arr", Type::getArray(Type::getInt(), 5)));
+        regTable.insert(Symbol::createVariable("carr", Type::getArray(Type::getInt(true), 5)));
+        regTable.insert(Symbol::createFunction(
+            "takeInt",
+            Type::getVoid(),
+            {Type::getInt()},
+            false,
+            ParameterListKind::Typed
+        ));
+        regTable.insert(Symbol::createFunction(
+            "takeConstIntPtr",
+            Type::getVoid(),
+            {Type::getPointer(Type::getInt(true))},
+            false,
+            ParameterListKind::Typed
+        ));
+
+        CallChecker checker(regTable);
+        // Arity mismatch still short-circuits
+        CHECK_FALSE(checker.check(*makeParser("takeInt()").parseExpression()));
+        CHECK(checker.diagnostics().back().message == "too few arguments to function 'takeInt'");
+        // Primitive narrowing conversion still accepted
+        CHECK(checker.check(*makeParser("takeInt(2.5)").parseExpression()));
+        // Const addition on array decay still accepted
+        CHECK(checker.check(*makeParser("takeConstIntPtr(arr)").parseExpression()));
+        CHECK(checker.check(*makeParser("takeConstIntPtr(carr)").parseExpression()));
+    }
+}

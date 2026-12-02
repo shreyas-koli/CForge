@@ -1,6 +1,9 @@
 #include <catch2/catch.hpp>
 
 #include "semantic/type_checker.h"
+#include "semantic/checks/call_check.h"
+#include "semantic/checks/return_check.h"
+#include "semantic/checks/undeclared.h"
 #include "semantic/symbol_table.h"
 #include "ast/assign_expr.h"
 #include "ast/binary_expr.h"
@@ -12,6 +15,7 @@
 #include "ast/if_stmt.h"
 #include "ast/literal_expression.h"
 #include "ast/program.h"
+#include "ast/return_stmt.h"
 #include "ast/unary_expr.h"
 #include "ast/var_decl.h"
 #include "ast/while_stmt.h"
@@ -844,5 +848,396 @@ TEST_CASE("TypeChecker: 14 - Statement and program integration", "[semantic][typ
         CHECK_FALSE(checker.hasErrors());
         CHECK(checker.errorCount() == 0);
         CHECK(checker.symbolTable().empty());
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 16. DEF-003 Regression Tests: Unsupported General String-Literal Diagnostics
+// -----------------------------------------------------------------------------
+TEST_CASE("TypeChecker: 16 - DEF-003 unsupported general string-literal diagnostics", "[semantic][type_check][def003]") {
+    const std::string unsupportedMsg = "general string-literal expressions are not supported";
+
+    SECTION("Group A: Direct unsupported string expressions emit diagnostic and return nullptr") {
+        SECTION("Positioned non-empty string literal") {
+            Parser p = makeParser("\n   \"hello\"");
+            auto expr = p.parseExpression();
+            REQUIRE(expr != nullptr);
+            CHECK_FALSE(p.hasError());
+
+            TypeChecker checker;
+            auto res = checker.inferType(*expr);
+            CHECK(res == nullptr);
+            CHECK(checker.hasErrors());
+            REQUIRE(checker.errorCount() == 1);
+            REQUIRE(checker.diagnostics().size() == 1);
+            const auto& diag = checker.diagnostics()[0];
+            CHECK(diag.severity == DiagnosticSeverity::Error);
+            CHECK(diag.message.find(unsupportedMsg) != std::string::npos);
+            CHECK(diag.location.line == 2);
+            CHECK(diag.location.column == 4);
+            CHECK(diag.location.line == expr->location().line);
+            CHECK(diag.location.column == expr->location().column);
+        }
+
+        SECTION("Empty string literal and string literal with embedded NUL") {
+            for (const char* exprSrc : {"\"\"", "\"a\\0b\""}) {
+                Parser p = makeParser(exprSrc);
+                auto expr = p.parseExpression();
+                REQUIRE(expr != nullptr);
+
+                TypeChecker checker;
+                CHECK(checker.inferType(*expr) == nullptr);
+                CHECK(checker.hasErrors());
+                REQUIRE(checker.errorCount() == 1);
+                CHECK(checker.diagnostics()[0].severity == DiagnosticSeverity::Error);
+                CHECK(checker.diagnostics()[0].message.find(unsupportedMsg) != std::string::npos);
+                CHECK(checker.diagnostics()[0].location.line == expr->location().line);
+                CHECK(checker.diagnostics()[0].location.column == expr->location().column);
+            }
+        }
+    }
+
+    SECTION("Group B: Nested unsupported string expressions propagate cleanly without cascades") {
+        for (const char* exprSrc : {"\"hello\"[0]", "\"hello\" + 1", "*\"hello\"", "&\"hello\"", "1 + \"hello\""}) {
+            INFO("Expression: " << exprSrc);
+            Parser p = makeParser(exprSrc);
+            auto expr = p.parseExpression();
+            REQUIRE(expr != nullptr);
+            CHECK_FALSE(p.hasError());
+
+            TypeChecker checker;
+            CHECK(checker.inferType(*expr) == nullptr);
+            CHECK(checker.hasErrors());
+            REQUIRE(checker.errorCount() == 1);
+            REQUIRE(checker.diagnostics().size() == 1);
+            CHECK(checker.diagnostics()[0].severity == DiagnosticSeverity::Error);
+            CHECK(checker.diagnostics()[0].message.find(unsupportedMsg) != std::string::npos);
+        }
+
+        SECTION("Conditional expression with two unsupported string operands") {
+            Parser p = makeParser("1 ? \"hello\" : \"world\"");
+            auto expr = p.parseExpression();
+            REQUIRE(expr != nullptr);
+            CHECK_FALSE(p.hasError());
+
+            TypeChecker checker;
+            CHECK(checker.inferType(*expr) == nullptr);
+            CHECK(checker.hasErrors());
+            REQUIRE(checker.errorCount() == 2);
+            CHECK(checker.diagnostics()[0].message.find(unsupportedMsg) != std::string::npos);
+            CHECK(checker.diagnostics()[1].message.find(unsupportedMsg) != std::string::npos);
+        }
+    }
+
+    SECTION("Group C: Declaration initialization failures emit meaningful diagnostics") {
+        for (const char* declSrc : {"char ch = \"hello\"[0];", "int x = \"hello\"[0];"}) {
+            INFO("Declaration: " << declSrc);
+            Parser p = makeParser(declSrc);
+            auto decl = p.parseVarDecl();
+            REQUIRE(decl != nullptr);
+            CHECK_FALSE(p.hasError());
+
+            TypeChecker checker;
+            CHECK_FALSE(checker.check(*decl));
+            CHECK(checker.hasErrors());
+            REQUIRE(checker.errorCount() == 1);
+            CHECK(checker.diagnostics()[0].message.find(unsupportedMsg) != std::string::npos);
+            CHECK(checker.diagnostics()[0].message.find("incompatible types in initialization") == std::string::npos);
+        }
+
+        for (const char* declSrc : {"char *p = \"hello\";", "const char *q = \"hello\";"}) {
+            INFO("Declaration: " << declSrc);
+            Parser p = makeParser(declSrc);
+            auto decl = p.parseVarDecl();
+            REQUIRE(decl != nullptr);
+            CHECK_FALSE(p.hasError());
+
+            TypeChecker checker;
+            CHECK_FALSE(checker.check(*decl));
+            CHECK(checker.hasErrors());
+            REQUIRE(checker.errorCount() == 1);
+            CHECK(checker.diagnostics()[0].message.find("incompatible types in initialization") != std::string::npos);
+        }
+    }
+
+    SECTION("Group D: Supported Day 62 character-array initializations remain valid") {
+        struct ValidCharArrayCase {
+            const char* src;
+            std::size_t expectedSize;
+            bool expectConst;
+            bool expectVolatile;
+        };
+        const ValidCharArrayCase cases[] = {
+            {"char name[] = \"Hello\";", 6, false, false},
+            {"char empty[] = \"\";", 1, false, false},
+            {"char exact[5] = \"Hello\";", 5, false, false},
+            {"char terminated[6] = \"Hello\";", 6, false, false},
+            {"char larger[10] = \"Hello\";", 10, false, false},
+            {"const char text[] = \"Hello\";", 6, true, false},
+            {"volatile char buffer[] = \"Hello\";", 6, false, true},
+        };
+
+        for (const auto& tc : cases) {
+            INFO("Declaration: " << tc.src);
+            Parser p = makeParser(tc.src);
+            auto decl = p.parseVarDecl();
+            REQUIRE(decl != nullptr);
+            CHECK_FALSE(p.hasError());
+            REQUIRE(decl->type() != nullptr);
+
+            const auto* arr = dynamic_cast<const ArrayType*>(decl->type());
+            REQUIRE(arr != nullptr);
+            CHECK(arr->arraySize() == tc.expectedSize);
+            REQUIRE(arr->elementType() != nullptr);
+            CHECK(arr->elementType()->isChar());
+            CHECK(arr->elementType()->isConst() == tc.expectConst);
+            CHECK(arr->elementType()->isVolatile() == tc.expectVolatile);
+
+            TypeChecker checker;
+            CHECK(checker.check(*decl));
+            CHECK_FALSE(checker.hasErrors());
+            CHECK(checker.errorCount() == 0);
+        }
+
+        SECTION("Too-small char array and non-char array rejection remain intact") {
+            Parser pSmall = makeParser("char tooSmall[4] = \"Hello\";");
+            CHECK(pSmall.parseVarDecl() == nullptr);
+            CHECK(pSmall.hasError());
+            CHECK(pSmall.errorMessage().find("too long") != std::string::npos);
+
+            auto tooSmallAst = std::make_unique<VarDecl>(
+                Type::getArray(Type::getChar(), 4),
+                "tooSmall",
+                std::make_unique<LiteralExpression>(LiteralKind::String, "\"Hello\""));
+            TypeChecker cSmall;
+            CHECK_FALSE(cSmall.check(*tooSmallAst));
+            REQUIRE(cSmall.errorCount() == 1);
+            CHECK(cSmall.diagnostics()[0].message.find("too long") != std::string::npos);
+
+            Parser pInvalid = makeParser("int invalid[] = \"Hello\";");
+            CHECK(pInvalid.parseVarDecl() == nullptr);
+            CHECK(pInvalid.hasError());
+            CHECK(pInvalid.errorMessage().find("character arrays") != std::string::npos);
+
+            auto invalidAst = std::make_unique<VarDecl>(
+                Type::getArray(Type::getInt(), 6),
+                "invalid",
+                std::make_unique<LiteralExpression>(LiteralKind::String, "\"Hello\""));
+            TypeChecker cInvalid;
+            CHECK_FALSE(cInvalid.check(*invalidAst));
+            REQUIRE(cInvalid.errorCount() == 1);
+            CHECK(cInvalid.diagnostics()[0].message.find("incompatible types in initialization") != std::string::npos);
+        }
+    }
+
+    SECTION("Group E: Decoded string content and escape-sequence sizing remain preserved") {
+        struct EscapedCase {
+            const char* src;
+            std::size_t expectedArraySize;
+            std::string expectedDecoded;
+        };
+        const EscapedCase cases[] = {
+            {"char a[] = \"a\\nb\";", 4, std::string("a\nb")},
+            {"char b[] = \"\\t\";", 2, std::string("\t")},
+            {"char c[] = \"\\\\\";", 2, std::string("\\")},
+            {"char d[] = \"\\\"\";", 2, std::string("\"")},
+            {"char e[] = \"\\0\";", 2, std::string("\0", 1)},
+            {"char f[] = \"a\\0b\";", 4, std::string("a\0b", 3)},
+        };
+
+        for (const auto& tc : cases) {
+            INFO("Declaration: " << tc.src);
+            Parser p = makeParser(tc.src);
+            auto decl = p.parseVarDecl();
+            REQUIRE(decl != nullptr);
+            CHECK_FALSE(p.hasError());
+
+            const auto* arr = dynamic_cast<const ArrayType*>(decl->type());
+            REQUIRE(arr != nullptr);
+            CHECK(arr->arraySize() == tc.expectedArraySize);
+
+            const auto* lit = dynamic_cast<const LiteralExpression*>(decl->initializer());
+            REQUIRE(lit != nullptr);
+            CHECK(lit->decodedString() == tc.expectedDecoded);
+            CHECK(lit->decodedString().size() == tc.expectedDecoded.size());
+
+            TypeChecker checker;
+            CHECK(checker.check(*decl));
+            CHECK_FALSE(checker.hasErrors());
+        }
+    }
+
+    SECTION("Group F: CallChecker integration with unsupported string arguments") {
+        auto setupCallTable = [](SymbolTable& tbl) {
+            tbl.insert(Symbol::createFunction(
+                "takeInt", Type::getVoid(), {Type::getInt()}, false, ParameterListKind::Typed));
+            tbl.insert(Symbol::createFunction(
+                "takeIntPtr", Type::getVoid(), {Type::getPointer(Type::getInt())}, false, ParameterListKind::Typed));
+            tbl.insert(Symbol::createVariable("p", Type::getPointer(Type::getInt())));
+            tbl.insert(Symbol::createVariable("arr", Type::getArray(Type::getInt(), 4)));
+        };
+
+        SECTION("takeInt(\"hello\"[0]) and takeIntPtr(\"hello\" + 1) propagate DEF-003 diagnostic") {
+            for (const char* callSrc : {"takeInt(\"hello\"[0])", "takeIntPtr(\"hello\" + 1)"}) {
+                INFO("Call: " << callSrc);
+                SymbolTable table;
+                setupCallTable(table);
+                CallChecker checker(table);
+
+                Parser p = makeParser(callSrc);
+                auto expr = p.parseExpression();
+                REQUIRE(expr != nullptr);
+
+                CHECK_FALSE(checker.check(*expr));
+                REQUIRE(checker.errorCount() == 1);
+                CHECK(checker.diagnostics()[0].message.find(unsupportedMsg) != std::string::npos);
+                CHECK(checker.diagnostics()[0].message.find("incompatible type for argument") == std::string::npos);
+            }
+        }
+
+        SECTION("takeIntPtr(\"hello\") preserves context-specific string-literal diagnostic without duplicates") {
+            SymbolTable table;
+            setupCallTable(table);
+            CallChecker checker(table);
+
+            Parser p = makeParser("takeIntPtr(\"hello\")");
+            auto expr = p.parseExpression();
+            REQUIRE(expr != nullptr);
+
+            CHECK_FALSE(checker.check(*expr));
+            REQUIRE(checker.errorCount() == 1);
+            CHECK(checker.diagnostics()[0].message.find("cannot convert string literal to 'int*'") != std::string::npos);
+        }
+
+        SECTION("Valid integer, pointer, and decayed-array calls remain accepted") {
+            SymbolTable table;
+            setupCallTable(table);
+            CallChecker checker(table);
+
+            for (const char* callSrc : {"takeInt(42)", "takeIntPtr(p)", "takeIntPtr(arr)"}) {
+                Parser p = makeParser(callSrc);
+                auto expr = p.parseExpression();
+                REQUIRE(expr != nullptr);
+                CHECK(checker.check(*expr));
+                CHECK_FALSE(checker.hasErrors());
+            }
+        }
+
+        SECTION("Undeclared argument ownership stays with UndeclaredChecker") {
+            SymbolTable table;
+            setupCallTable(table);
+
+            Parser p = makeParser("takeInt(missing)");
+            auto expr = p.parseExpression();
+            REQUIRE(expr != nullptr);
+
+            UndeclaredChecker undecl(table);
+            CHECK_FALSE(undecl.check(*expr));
+            REQUIRE(undecl.errorCount() == 1);
+
+            CallChecker callChecker(table);
+            CHECK(callChecker.check(*expr));
+            CHECK_FALSE(callChecker.hasErrors());
+            CHECK(callChecker.errorCount() == 0);
+        }
+    }
+
+    SECTION("Group G: ReturnChecker integration with unsupported string returns") {
+        SymbolTable table;
+        table.insert(Symbol::createVariable("p", Type::getPointer(Type::getInt())));
+        table.insert(Symbol::createVariable("arr", Type::getArray(Type::getInt(), 4)));
+        auto intType = Type::getInt();
+        auto intPtrType = Type::getPointer(Type::getInt());
+
+        SECTION("return \"hello\"[0]; propagates DEF-003 diagnostic with exact location") {
+            Parser p = makeParser("\n    return \"hello\"[0];");
+            auto ret = p.parseReturnStatement();
+            REQUIRE(ret != nullptr);
+
+            ReturnChecker checker(table);
+            CHECK_FALSE(checker.checkReturn(*ret, *intType, "ret_idx"));
+            REQUIRE(checker.errorCount() == 1);
+            CHECK(checker.diagnostics()[0].severity == DiagnosticSeverity::Error);
+            CHECK(checker.diagnostics()[0].message.find(unsupportedMsg) != std::string::npos);
+            CHECK(checker.diagnostics()[0].message.find("incompatible return type") == std::string::npos);
+            CHECK(checker.diagnostics()[0].location.line == 2);
+            CHECK(checker.diagnostics()[0].location.column == 12);
+        }
+
+        SECTION("return \"hello\" + 1; propagates DEF-003 diagnostic cleanly") {
+            Parser p = makeParser("return \"hello\" + 1;");
+            auto ret = p.parseReturnStatement();
+            REQUIRE(ret != nullptr);
+
+            ReturnChecker checker(table);
+            CHECK_FALSE(checker.checkReturn(*ret, *intPtrType, "ret_add"));
+            REQUIRE(checker.errorCount() == 1);
+            CHECK(checker.diagnostics()[0].message.find(unsupportedMsg) != std::string::npos);
+            CHECK(checker.diagnostics()[0].message.find("incompatible return type") == std::string::npos);
+        }
+
+        SECTION("return \"hello\"; preserves context-specific string-literal diagnostic") {
+            Parser p = makeParser("return \"hello\";");
+            auto ret = p.parseReturnStatement();
+            REQUIRE(ret != nullptr);
+
+            ReturnChecker checker(table);
+            CHECK_FALSE(checker.checkReturn(*ret, *intPtrType, "ret_lit"));
+            REQUIRE(checker.errorCount() == 1);
+            CHECK(checker.diagnostics()[0].message.find("cannot convert string literal to 'int*'") != std::string::npos);
+        }
+
+        SECTION("Valid integer and pointer returns remain accepted") {
+            ReturnChecker checker(table);
+            Parser p1 = makeParser("return 42;");
+            Parser p2 = makeParser("return p;");
+            Parser p3 = makeParser("return arr;");
+            CHECK(checker.checkReturn(*p1.parseReturnStatement(), *intType, "ok_int"));
+            CHECK(checker.checkReturn(*p2.parseReturnStatement(), *intPtrType, "ok_ptr"));
+            CHECK(checker.checkReturn(*p3.parseReturnStatement(), *intPtrType, "ok_arr"));
+            CHECK_FALSE(checker.hasErrors());
+        }
+    }
+
+    SECTION("Group H: Diagnostic lifecycle and checker reuse across checks") {
+        SymbolTable table;
+        table.insert(Symbol::createVariable("x", Type::getInt()));
+        TypeChecker checker(table);
+
+        // 1. Unsupported string expression -> errorCount() == 1
+        auto strIdx = makeParser("\"hello\"[0]").parseExpression();
+        REQUIRE(strIdx != nullptr);
+        CHECK(checker.inferType(*strIdx) == nullptr);
+        REQUIRE(checker.errorCount() == 1);
+
+        // 2. Valid numeric expression succeeds and does not re-emit prior diagnostics
+        auto validAdd = makeParser("x + 1").parseExpression();
+        REQUIRE(validAdd != nullptr);
+        auto addType = checker.inferType(*validAdd);
+        REQUIRE(addType != nullptr);
+        CHECK(addType->isInt());
+        REQUIRE(checker.errorCount() == 1);
+
+        // 3. Another unsupported string expression -> errorCount() == 2
+        auto strDeref = makeParser("*\"world\"").parseExpression();
+        REQUIRE(strDeref != nullptr);
+        CHECK(checker.inferType(*strDeref) == nullptr);
+        REQUIRE(checker.errorCount() == 2);
+
+        // 4. clear() resets accumulated diagnostics and TypeChecker state
+        checker.clear();
+        CHECK_FALSE(checker.hasErrors());
+        CHECK(checker.errorCount() == 0);
+        CHECK(table.empty());
+
+        // 5. Re-populate external SymbolTable and validate expression after reset
+        table.insert(Symbol::createVariable("x", Type::getInt()));
+        auto validAfterClear = makeParser("x + 2").parseExpression();
+        REQUIRE(validAfterClear != nullptr);
+        auto postResetType = checker.inferType(*validAfterClear);
+        REQUIRE(postResetType != nullptr);
+        CHECK(postResetType->isInt());
+        CHECK_FALSE(checker.hasErrors());
+        CHECK(checker.errorCount() == 0);
     }
 }

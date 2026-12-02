@@ -5,28 +5,47 @@
 #include <unordered_map>
 
 // =============================================================================
-// decodeEscape()  — Day 7
+// decodeEscape()  — Day 7 / DEF-005
 // =============================================================================
 //
 // Maps the character that immediately follows a '\' in C source text to the
-// actual character it represents at runtime.
+// actual character it represents at runtime. Returns true and stores the
+// decoded value in outChar on success, or returns false when the escape
+// sequence is outside the supported subset or invalid.
 //
-// Only the seven sequences below are part of the Day 7 scope.
-// An unknown escape character (e.g. '\q') returns '\0'; the lexeme in the
-// Token still retains the raw source characters (e.g. "\q") so a later
-// diagnostic phase can report the error with the original text.
-//
-char decodeEscape(char escapedChar) {
+bool decodeEscape(char escapedChar, char& outChar) noexcept {
     switch (escapedChar) {
-        case 'n':  return '\n';
-        case 't':  return '\t';
-        case '\\': return '\\';
-        case '\'': return '\'';
-        case '"':  return '"';
-        case '0':  return '\0';
-        case 'r':  return '\r';
-        default:   return '\0'; // unknown escape
+        case 'n':  outChar = '\n'; return true;
+        case 't':  outChar = '\t'; return true;
+        case '\\': outChar = '\\'; return true;
+        case '\'': outChar = '\''; return true;
+        case '"':  outChar = '"';  return true;
+        case '0':  outChar = '\0'; return true;
+        case 'r':  outChar = '\r'; return true;
+        default:   outChar = '\0'; return false; // unsupported or invalid escape
     }
+}
+
+static std::string formatEscapeError(char escapedChar) {
+    if (escapedChar == 'x' || escapedChar == 'X') {
+        return "<error: unsupported hexadecimal escape sequence '\\" +
+               std::string(1, escapedChar) + "'>";
+    }
+    if (escapedChar >= '1' && escapedChar <= '7') {
+        return "<error: unsupported octal escape sequence '\\" +
+               std::string(1, escapedChar) + "'>";
+    }
+    if (escapedChar == 'u' || escapedChar == 'U') {
+        return "<error: unsupported universal character name '\\" +
+               std::string(1, escapedChar) + "'>";
+    }
+    if (escapedChar == 'a' || escapedChar == 'b' ||
+        escapedChar == 'f' || escapedChar == 'v' || escapedChar == '?') {
+        return "<error: unsupported escape sequence '\\" +
+               std::string(1, escapedChar) + "'>";
+    }
+    return "<error: invalid escape sequence '\\" +
+           std::string(1, escapedChar) + "'>";
 }
 
 // =============================================================================
@@ -423,6 +442,9 @@ Token Lexer::scanStringLiteral() {
     std::string lexeme;
     lexeme += advance(); // consume and record opening '"'
 
+    bool hasEscapeError = false;
+    std::string escapeErrorLexeme;
+
     while (true) {
         if (isAtEnd() || peek() == '\n') {
             // Unterminated string literal.
@@ -437,19 +459,39 @@ Token Lexer::scanStringLiteral() {
         }
 
         if (peek() == '\\') {
-            // Escape sequence: preserve source spelling in lexeme.
+            // Escape sequence: preserve source spelling in lexeme and validate support.
             lexeme += advance();          // consume '\'
-            if (!isAtEnd()) {
-                char escaped = advance(); // consume the escape character
-                lexeme += escaped;
-                // decodeEscape(escaped) gives the runtime value;
-                // that decoded value is NOT stored in the lexeme (the lexeme
-                // always mirrors source text). Future AST/IR phases will decode.
+            if (isAtEnd() || peek() == '\n') {
+                return Token{TokenType::Punctuation,
+                             "<error: unterminated string>",
+                             startLine, startColumn};
+            }
+            char escaped = advance();     // consume the escape character
+            lexeme += escaped;
+            char decodedChar = '\0';
+            if (!decodeEscape(escaped, decodedChar)) {
+                if (!hasEscapeError) {
+                    hasEscapeError = true;
+                    escapeErrorLexeme = formatEscapeError(escaped);
+                }
+            } else if (escaped == '0' && !isAtEnd() && peek() >= '0' && peek() <= '7') {
+                // Reject multi-digit octal escapes starting with '\0' (e.g. \00, \012)
+                // rather than misinterpreting them as NUL followed by ordinary digits.
+                if (!hasEscapeError) {
+                    hasEscapeError = true;
+                    escapeErrorLexeme = "<error: unsupported octal escape sequence '\\0'>";
+                }
             }
             continue;
         }
 
         lexeme += advance(); // normal character
+    }
+
+    if (hasEscapeError) {
+        return Token{TokenType::Punctuation,
+                     escapeErrorLexeme,
+                     startLine, startColumn};
     }
 
     return Token{TokenType::String, lexeme, startLine, startColumn};
@@ -487,12 +529,42 @@ Token Lexer::scanCharLiteral() {
     if (peek() == '\\') {
         // Escape sequence.
         lexeme += advance();          // consume '\'
-        if (isAtEnd()) {
+        if (isAtEnd() || peek() == '\n') {
             return Token{TokenType::Punctuation,
                          "<error: unterminated char literal>",
                          startLine, startColumn};
         }
-        lexeme += advance();          // consume the escape character
+        char escaped = advance();     // consume the escape character
+        lexeme += escaped;
+
+        char decodedChar = '\0';
+        const bool isMultiDigitOctal =
+            (escaped == '0' && !isAtEnd() && peek() >= '0' && peek() <= '7');
+        if (!decodeEscape(escaped, decodedChar) || isMultiDigitOctal) {
+            // Consume remaining literal body up to closing '\'' so subsequent
+            // tokens recover cleanly without emitting spurious integer/quote tokens.
+            while (!isAtEnd() && peek() != '\n' && peek() != '\'') {
+                if (peek() == '\\') {
+                    advance();
+                    if (!isAtEnd() && peek() != '\n') {
+                        advance();
+                    }
+                    continue;
+                }
+                advance();
+            }
+            if (isAtEnd() || peek() != '\'') {
+                return Token{TokenType::Punctuation,
+                             "<error: unterminated char literal>",
+                             startLine, startColumn};
+            }
+            advance(); // consume closing '\''
+            return Token{TokenType::Punctuation,
+                         isMultiDigitOctal
+                             ? std::string("<error: unsupported octal escape sequence '\\0'>")
+                             : formatEscapeError(escaped),
+                         startLine, startColumn};
+        }
     } else if (peek() == '\'') {
         // Empty char literal '' -> error.
         lexeme += advance(); // consume closing quote for lexeme completeness

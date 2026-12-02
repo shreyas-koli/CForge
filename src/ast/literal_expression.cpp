@@ -19,19 +19,41 @@ LiteralExpression::LiteralExpression(LiteralKind kind, std::string value, Source
 
 LiteralExpression::~LiteralExpression() = default;
 
-std::string LiteralExpression::decodedString() const {
-    if (m_kind != LiteralKind::String || m_value.size() < 2) {
-        return {};
+bool LiteralExpression::tryDecodeString(std::string& out) const {
+    out.clear();
+    if (m_kind != LiteralKind::String || m_value.size() < 2 ||
+        m_value.front() != '"' || m_value.back() != '"') {
+        return false;
     }
     std::string result;
     const std::size_t end = m_value.size() - 1;
     for (std::size_t i = 1; i < end; ++i) {
-        if (m_value[i] == '\\' && i + 1 < end) {
-            result.push_back(decodeEscape(m_value[i + 1]));
+        if (m_value[i] == '\\') {
+            if (i + 1 >= end) {
+                return false;
+            }
+            char decodedChar = '\0';
+            if (!decodeEscape(m_value[i + 1], decodedChar)) {
+                return false;
+            }
+            if (m_value[i + 1] == '0' && i + 2 < end &&
+                m_value[i + 2] >= '0' && m_value[i + 2] <= '7') {
+                return false;
+            }
+            result.push_back(decodedChar);
             ++i;
         } else {
             result.push_back(m_value[i]);
         }
+    }
+    out = std::move(result);
+    return true;
+}
+
+std::string LiteralExpression::decodedString() const {
+    std::string result;
+    if (!tryDecodeString(result)) {
+        return {};
     }
     return result;
 }

@@ -2,6 +2,8 @@
 
 #include "ast/literal_expression.h"
 
+#include <cstddef>
+
 // =============================================================================
 // ReturnChecker Implementation (Day 51)
 // =============================================================================
@@ -96,11 +98,25 @@ bool ReturnChecker::validateReturn(const ReturnStmt& ret,
         }
     }
 
-    // Infer expression type using TypeChecker (Requirement 4)
+    // Infer expression type using TypeChecker and propagate newly generated diagnostics
+    const std::size_t diagBefore = m_typeChecker.diagnostics().size();
     auto exprType = m_typeChecker.inferType(*expr);
+    const auto& tcDiags = m_typeChecker.diagnostics();
+    bool exprHasError = false;
+    for (std::size_t d = diagBefore; d < tcDiags.size(); ++d) {
+        m_diagnostics.push_back(tcDiags[d]);
+        if (tcDiags[d].isError()) {
+            exprHasError = true;
+        }
+    }
+
+    if (exprHasError) {
+        return false;
+    }
+
     if (!exprType) {
-        // If type inference failed (e.g. undeclared identifier or invalid op),
-        // avoid cascading diagnostics (Requirement 7).
+        // If type inference returned nullptr without emitting an error
+        // (e.g. undeclared identifier owned by UndeclaredChecker), avoid cascading diagnostics.
         return false;
     }
 

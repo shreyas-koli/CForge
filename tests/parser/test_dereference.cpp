@@ -1,8 +1,10 @@
 #include <catch2/catch.hpp>
 
 #include "ast/ast.h"
+#include "ast/assign_expr.h"
 #include "ast/binary_expr.h"
 #include "ast/identifier_expression.h"
+#include "ast/index_expr.h"
 #include "ast/literal_expression.h"
 #include "ast/printer.h"
 #include "ast/unary_expr.h"
@@ -289,5 +291,75 @@ TEST_CASE("Dereference: Semantic type checking and diagnostics", "[semantic][typ
         auto diags = checkUndeclared(*expr, table);
         REQUIRE(diags.size() == 1);
         CHECK(diags[0].identifier == "missing_ptr");
+    }
+}
+
+TEST_CASE("Dereference: DEF-006 Precedence distinction between *pp[0] and (*pp)[0]", "[parser][expr][unary][indexing][dereference][def006]") {
+    SymbolTable table;
+    table.insert(Symbol::createVariable("pp", Type::getPointer(Type::getPointer(Type::getInt()))));
+
+    SECTION("*pp[0] parses as UnaryExpr(*, IndexExpr(pp, 0))") {
+        Parser parser = makeParser("*pp[0]");
+        auto expr = parser.parseExpression();
+        REQUIRE(expr != nullptr);
+        CHECK_FALSE(parser.hasError());
+        CHECK(parser.isAtEnd());
+
+        const auto* outerUnary = dynamic_cast<const UnaryExpr*>(expr.get());
+        REQUIRE(outerUnary != nullptr);
+        CHECK(outerUnary->op() == "*");
+
+        const auto* innerIdx = dynamic_cast<const IndexExpr*>(outerUnary->operand());
+        REQUIRE(innerIdx != nullptr);
+        const auto* baseId = dynamic_cast<const IdentifierExpression*>(innerIdx->base());
+        REQUIRE(baseId != nullptr);
+        CHECK(baseId->name() == "pp");
+        const auto* idxLit = dynamic_cast<const LiteralExpression*>(innerIdx->index());
+        REQUIRE(idxLit != nullptr);
+        CHECK(idxLit->value() == "0");
+
+        TypeChecker tc(table);
+        auto inferred = tc.inferType(*expr);
+        REQUIRE(inferred != nullptr);
+        CHECK(inferred->isInt());
+        CHECK_FALSE(tc.hasErrors());
+
+        auto assignRes = tc.inferType(*makeParser("*pp[0] = 1").parseExpression());
+        REQUIRE(assignRes != nullptr);
+        CHECK(assignRes->isInt());
+        CHECK_FALSE(tc.hasErrors());
+    }
+
+    SECTION("(*pp)[0] parses as IndexExpr(UnaryExpr(*, pp), 0)") {
+        Parser parser = makeParser("(*pp)[0]");
+        auto expr = parser.parseExpression();
+        REQUIRE(expr != nullptr);
+        CHECK_FALSE(parser.hasError());
+        CHECK(parser.isAtEnd());
+
+        const auto* outerIdx = dynamic_cast<const IndexExpr*>(expr.get());
+        REQUIRE(outerIdx != nullptr);
+
+        const auto* innerUnary = dynamic_cast<const UnaryExpr*>(outerIdx->base());
+        REQUIRE(innerUnary != nullptr);
+        CHECK(innerUnary->op() == "*");
+        const auto* innerId = dynamic_cast<const IdentifierExpression*>(innerUnary->operand());
+        REQUIRE(innerId != nullptr);
+        CHECK(innerId->name() == "pp");
+
+        const auto* idxLit = dynamic_cast<const LiteralExpression*>(outerIdx->index());
+        REQUIRE(idxLit != nullptr);
+        CHECK(idxLit->value() == "0");
+
+        TypeChecker tc(table);
+        auto inferred = tc.inferType(*expr);
+        REQUIRE(inferred != nullptr);
+        CHECK(inferred->isInt());
+        CHECK_FALSE(tc.hasErrors());
+
+        auto assignRes = tc.inferType(*makeParser("(*pp)[0] = 2").parseExpression());
+        REQUIRE(assignRes != nullptr);
+        CHECK(assignRes->isInt());
+        CHECK_FALSE(tc.hasErrors());
     }
 }

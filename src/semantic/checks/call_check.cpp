@@ -253,10 +253,26 @@ bool CallChecker::validateCall(const std::string& calleeName,
                 }
             }
 
-            // Infer argument type using TypeChecker
+            // Infer argument type using TypeChecker and propagate newly generated diagnostics
+            const std::size_t diagBefore = m_typeChecker.diagnostics().size();
             auto argType = m_typeChecker.inferType(*arg);
+            const auto& tcDiags = m_typeChecker.diagnostics();
+            bool argHasError = false;
+            for (std::size_t d = diagBefore; d < tcDiags.size(); ++d) {
+                m_diagnostics.push_back(tcDiags[d]);
+                if (tcDiags[d].isError()) {
+                    argHasError = true;
+                }
+            }
+
+            if (argHasError) {
+                typesValid = false;
+                continue;
+            }
+
             if (!argType) {
-                // If type inference failed or returned nullptr, avoid cascading errors
+                // If type inference returned nullptr without emitting an error
+                // (e.g. undeclared identifier owned by UndeclaredChecker), avoid cascading errors
                 continue;
             }
 
