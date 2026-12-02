@@ -33,7 +33,7 @@ ConversionKind getConversionKind(const Type& source, const Type& destination) {
     // Identity: source and destination types have identical underlying kinds
     // (const qualification does not alter underlying numeric category)
     if (srcKind == dstKind) {
-        if (srcKind == TypeKind::Array) {
+        if (srcKind == TypeKind::Array || srcKind == TypeKind::Struct) {
             return ConversionKind::Invalid;
         }
         if (srcKind == TypeKind::Pointer) {

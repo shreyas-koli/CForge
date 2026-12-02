@@ -7,6 +7,7 @@
 // Forward declarations
 class Program;
 class Function;
+class StructDecl;
 class VariableDeclaration;
 class VarDecl;
 class LiteralExpression;
@@ -55,6 +56,7 @@ private:
     void printNode(std::ostream& out, const ASTNode* node, int level) const;
     void printProgram(std::ostream& out, const Program* prog, int level) const;
     void printFunction(std::ostream& out, const Function* fn, int level) const;
+    void printStructDecl(std::ostream& out, const StructDecl* sd, int level) const;
     void printVariableDeclaration(std::ostream& out, const VariableDeclaration* var, int level) const;
     void printVarDecl(std::ostream& out, const VarDecl* var, int level) const;
     void printLiteral(std::ostream& out, const LiteralExpression* lit, int level) const;

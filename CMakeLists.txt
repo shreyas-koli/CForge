@@ -33,6 +33,7 @@ add_executable(cforge
     src/ast/expression.cpp
     src/ast/program.cpp
     src/ast/function.cpp
+    src/ast/struct_decl.cpp
     src/ast/variable_declaration.cpp
     src/ast/var_decl.cpp
     src/ast/literal_expression.cpp
@@ -124,6 +125,8 @@ add_executable(cforge_tests
     tests/parser/test_storage_and_qualifiers.cpp
     tests/parser/test_declarations_and_scopes.cpp
     tests/types/test_phase5_integration.cpp
+    tests/types/test_struct_type.cpp
+    tests/parser/test_struct_declaration.cpp
     tests/semantic/test_symbol_table.cpp
     tests/semantic/test_scope_management.cpp
     tests/semantic/test_redeclaration.cpp
@@ -152,6 +155,7 @@ add_executable(cforge_tests
     src/ast/expression.cpp
     src/ast/program.cpp
     src/ast/function.cpp
+    src/ast/struct_decl.cpp
     src/ast/variable_declaration.cpp
     src/ast/var_decl.cpp
     src/ast/literal_expression.cpp

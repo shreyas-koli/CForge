@@ -1,5 +1,6 @@
 #include "parser/parser.h"
 #include "ast/function.h"
+#include "ast/struct_decl.h"
 #include "ast/variable_declaration.h"
 #include "ast/var_decl.h"
 #include "ast/program.h"
@@ -10,6 +11,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <limits>
+#include <unordered_set>
 #include <vector>
 
 // =============================================================================
@@ -150,6 +152,123 @@ static bool parseDeclarationSpecifiers(Parser& parser, DeclSpecifiers& specs,
             parser.error("Expected type specifier");
         }
         return false;
+    }
+
+    return true;
+}
+
+static void parsePointerDeclarators(Parser& parser, std::shared_ptr<Type>& type) {
+    // Pointer declarators: zero or more '*' with optional cv-qualifiers (Day 57)
+    while (!parser.isAtEnd() && parser.check(TokenType::Operator) && parser.peek().lexeme == "*") {
+        parser.advance(); // consume '*'
+        bool ptrConst = false;
+        bool ptrVolatile = false;
+        while (!parser.isAtEnd() && parser.check(TokenType::Keyword) &&
+               (parser.peek().lexeme == "const" || parser.peek().lexeme == "volatile")) {
+            if (parser.peek().lexeme == "const") {
+                ptrConst = true;
+            } else {
+                ptrVolatile = true;
+            }
+            parser.advance();
+        }
+        type = std::make_shared<PointerType>(std::move(type), ptrConst, ptrVolatile);
+    }
+}
+
+static bool parseArrayDimensions(Parser& parser,
+                                 std::shared_ptr<Type>& type,
+                                 bool allowUnsized,
+                                 bool& hasUnsizedArray) {
+    hasUnsizedArray = false;
+    if (parser.isAtEnd() || !parser.check(TokenType::Punctuation) || parser.peek().lexeme != "[") {
+        return true;
+    }
+
+    // Collect all dimension sizes in declaration order: int a[D0][D1][D2]
+    std::vector<std::size_t> dims;
+
+    while (!parser.isAtEnd() && parser.check(TokenType::Punctuation) && parser.peek().lexeme == "[") {
+        parser.advance(); // consume '['
+
+        if (parser.isAtEnd()) {
+            parser.error("Expected array size before end of input");
+            return false;
+        }
+
+        // Empty array size: '[]'
+        if (parser.check(TokenType::Punctuation) && parser.peek().lexeme == "]") {
+            parser.advance(); // consume ']'
+            // Unsized '[]' is only permitted for a single-dimensional array followed by '='
+            if (allowUnsized && dims.empty() && !hasUnsizedArray &&
+                !parser.isAtEnd() && parser.check(TokenType::Operator) && parser.peek().lexeme == "=") {
+                hasUnsizedArray = true;
+                break;
+            }
+            parser.error("Expected array size between '[' and ']'");
+            return false;
+        }
+
+        // Negative array size: '[-5]'
+        if (parser.check(TokenType::Operator) && parser.peek().lexeme == "-") {
+            parser.advance(); // consume '-'
+            parser.error("Array size must be positive");
+            return false;
+        }
+
+        // Identifier / variable-length array: '[size]'
+        if (parser.check(TokenType::Identifier)) {
+            parser.error("Variable-length arrays are not supported");
+            return false;
+        }
+
+        // Must be an integer literal
+        if (!parser.check(TokenType::Integer)) {
+            parser.error("Expected integer constant for array size");
+            return false;
+        }
+
+        Token sizeTok = parser.advance();
+        errno = 0;
+        char* endPtr = nullptr;
+        const unsigned long long parsedSize = std::strtoull(sizeTok.lexeme.c_str(), &endPtr, 0);
+        if (endPtr == sizeTok.lexeme.c_str() || *endPtr != '\0') {
+            parser.error("Expected integer constant for array size");
+            return false;
+        }
+        if (errno == ERANGE || parsedSize > std::numeric_limits<std::size_t>::max()) {
+            parser.error("Array size exceeds maximum representable size");
+            return false;
+        }
+        if (parsedSize == 0) {
+            parser.error("Array size must be greater than zero");
+            return false;
+        }
+
+        // Expect closing ']'
+        if (parser.isAtEnd() || !parser.check(TokenType::Punctuation) || parser.peek().lexeme != "]") {
+            parser.error("Expected ']' after array size");
+            return false;
+        }
+        parser.advance(); // consume ']'
+
+        dims.push_back(static_cast<std::size_t>(parsedSize));
+    }
+
+    // If '[]' was followed by another '[' (e.g. 'int a[][4]'), reject as missing size
+    if (hasUnsizedArray && !parser.isAtEnd() && parser.check(TokenType::Punctuation) && parser.peek().lexeme == "[") {
+        parser.error("Expected array size between '[' and ']'");
+        return false;
+    }
+
+    // Construct nested ArrayType from innermost dimension outward so that
+    // the outermost dimension (dims[0]) becomes the outermost ArrayType.
+    for (auto it = dims.rbegin(); it != dims.rend(); ++it) {
+        type = Type::getArray(std::move(type), *it);
+        if (!type) {
+            parser.error("Array size in bytes exceeds maximum representable size");
+            return false;
+        }
     }
 
     return true;
@@ -412,22 +531,7 @@ std::unique_ptr<VarDecl> Parser::parseVarDecl() {
 
     auto type = getPrimitiveType(specs.typeKind, specs.isConst, specs.isVolatile);
 
-    // Pointer declarators: zero or more '*' with optional cv-qualifiers (Day 57)
-    while (!isAtEnd() && check(TokenType::Operator) && peek().lexeme == "*") {
-        advance(); // consume '*'
-        bool ptrConst = false;
-        bool ptrVolatile = false;
-        while (!isAtEnd() && check(TokenType::Keyword) &&
-               (peek().lexeme == "const" || peek().lexeme == "volatile")) {
-            if (peek().lexeme == "const") {
-                ptrConst = true;
-            } else {
-                ptrVolatile = true;
-            }
-            advance();
-        }
-        type = std::make_shared<PointerType>(std::move(type), ptrConst, ptrVolatile);
-    }
+    parsePointerDeclarators(*this, type);
 
     if (isAtEnd() || peek().type != TokenType::Identifier) {
         error("Expected identifier after type specifier");
@@ -440,92 +544,8 @@ std::unique_ptr<VarDecl> Parser::parseVarDecl() {
     // Array declarator: one or more consecutive '[' size ']' dimensions (Day 54 / Day 56)
     // or unsized '[]' for string-literal character array initialization (Day 62)
     bool hasUnsizedArray = false;
-    if (!isAtEnd() && check(TokenType::Punctuation) && peek().lexeme == "[") {
-        // Collect all dimension sizes in declaration order: int a[D0][D1][D2]
-        std::vector<std::size_t> dims;
-
-        while (!isAtEnd() && check(TokenType::Punctuation) && peek().lexeme == "[") {
-            advance(); // consume '['
-
-            if (isAtEnd()) {
-                error("Expected array size before end of input");
-                return nullptr;
-            }
-
-            // Empty array size: '[]'
-            if (check(TokenType::Punctuation) && peek().lexeme == "]") {
-                advance(); // consume ']'
-                // Unsized '[]' is only permitted for a single-dimensional array followed by '='
-                if (dims.empty() && !hasUnsizedArray &&
-                    !isAtEnd() && check(TokenType::Operator) && peek().lexeme == "=") {
-                    hasUnsizedArray = true;
-                    break;
-                }
-                error("Expected array size between '[' and ']'");
-                return nullptr;
-            }
-
-            // Negative array size: '[-5]'
-            if (check(TokenType::Operator) && peek().lexeme == "-") {
-                advance(); // consume '-'
-                error("Array size must be positive");
-                return nullptr;
-            }
-
-            // Identifier / variable-length array: '[size]'
-            if (check(TokenType::Identifier)) {
-                error("Variable-length arrays are not supported");
-                return nullptr;
-            }
-
-            // Must be an integer literal
-            if (!check(TokenType::Integer)) {
-                error("Expected integer constant for array size");
-                return nullptr;
-            }
-
-            Token sizeTok = advance();
-            errno = 0;
-            char* endPtr = nullptr;
-            const unsigned long long parsedSize = std::strtoull(sizeTok.lexeme.c_str(), &endPtr, 0);
-            if (endPtr == sizeTok.lexeme.c_str() || *endPtr != '\0') {
-                error("Expected integer constant for array size");
-                return nullptr;
-            }
-            if (errno == ERANGE || parsedSize > std::numeric_limits<std::size_t>::max()) {
-                error("Array size exceeds maximum representable size");
-                return nullptr;
-            }
-            if (parsedSize == 0) {
-                error("Array size must be greater than zero");
-                return nullptr;
-            }
-
-            // Expect closing ']'
-            if (isAtEnd() || !check(TokenType::Punctuation) || peek().lexeme != "]") {
-                error("Expected ']' after array size");
-                return nullptr;
-            }
-            advance(); // consume ']'
-
-            dims.push_back(static_cast<std::size_t>(parsedSize));
-        }
-
-        // If '[]' was followed by another '[' (e.g. 'int a[][4]'), reject as missing size
-        if (hasUnsizedArray && !isAtEnd() && check(TokenType::Punctuation) && peek().lexeme == "[") {
-            error("Expected array size between '[' and ']'");
-            return nullptr;
-        }
-
-        // Construct nested ArrayType from innermost dimension outward so that
-        // the outermost dimension (dims[0]) becomes the outermost ArrayType.
-        for (auto it = dims.rbegin(); it != dims.rend(); ++it) {
-            type = Type::getArray(std::move(type), *it);
-            if (!type) {
-                error("Array size in bytes exceeds maximum representable size");
-                return nullptr;
-            }
-        }
+    if (!parseArrayDimensions(*this, type, /*allowUnsized=*/true, hasUnsizedArray)) {
+        return nullptr;
     }
 
     std::unique_ptr<Expression> initializer = nullptr;
@@ -619,12 +639,182 @@ std::unique_ptr<VarDecl> Parser::parseVariableDeclaration() {
 }
 
 // =============================================================================
+// Parser::parseStructDeclaration() — Day 64 Struct Definitions
+// =============================================================================
+//
+// Grammar:
+//   struct-declaration:
+//       'struct' identifier '{' struct-member-declaration+ '}' ';'
+//
+//   struct-member-declaration:
+//       type-qualifier* primitive-type-specifier type-qualifier*
+//           pointer-declarators? identifier array-dimensions? ';'
+//
+std::unique_ptr<StructDecl> Parser::parseStructDeclaration() {
+    if (isAtEnd() || !check(TokenType::Keyword) || peek().lexeme != "struct") {
+        if (!hasError()) {
+            error("Expected 'struct' keyword");
+        }
+        return nullptr;
+    }
+
+    Token structTok = advance(); // consume 'struct'
+    SourceLocation structLoc = makeLocation(structTok);
+
+    if (isAtEnd()) {
+        error("Expected struct tag name after 'struct'");
+        return nullptr;
+    }
+
+    if (check(TokenType::Punctuation) && peek().lexeme == "{") {
+        error("Anonymous struct declarations are not supported (expected struct tag name)");
+        return nullptr;
+    }
+
+    if (!check(TokenType::Identifier)) {
+        error("Expected struct tag identifier after 'struct'");
+        return nullptr;
+    }
+
+    Token tagTok = advance();
+    std::string tag = tagTok.lexeme;
+
+    if (isAtEnd()) {
+        error("Expected '{' after 'struct " + tag + "'");
+        return nullptr;
+    }
+
+    if (check(TokenType::Punctuation) && peek().lexeme == ";") {
+        error("Struct forward declarations are not supported (expected '{')");
+        return nullptr;
+    }
+
+    if (!check(TokenType::Punctuation) || peek().lexeme != "{") {
+        error("Expected '{' after 'struct " + tag + "'");
+        return nullptr;
+    }
+    advance(); // consume '{'
+
+    if (isAtEnd()) {
+        error("Expected '}' to close struct '" + tag + "'");
+        return nullptr;
+    }
+
+    if (check(TokenType::Punctuation) && peek().lexeme == "}") {
+        error("Empty struct definitions are not supported in struct '" + tag + "'");
+        return nullptr;
+    }
+
+    std::vector<StructMember> members;
+    std::vector<SourceLocation> memberLocs;
+    std::unordered_set<std::string> seenMemberNames;
+
+    while (!isAtEnd() && !(check(TokenType::Punctuation) && peek().lexeme == "}")) {
+        DeclSpecifiers memSpecs;
+        if (!parseDeclarationSpecifiers(*this, memSpecs, /*allowStorageClass=*/false, /*allowRegisterOnly=*/false)) {
+            return nullptr;
+        }
+
+        auto memType = getPrimitiveType(memSpecs.typeKind, memSpecs.isConst, memSpecs.isVolatile);
+        parsePointerDeclarators(*this, memType);
+
+        // Reject direct 'void' object members (while allowing 'void *' pointers)
+        if (memType && memType->isVoid()) {
+            error("Struct member cannot have 'void' type");
+            return nullptr;
+        }
+
+        if (isAtEnd() || !check(TokenType::Identifier)) {
+            error("Expected member identifier in struct '" + tag + "'");
+            return nullptr;
+        }
+
+        Token memNameTok = advance();
+        std::string memName = memNameTok.lexeme;
+
+        if (!seenMemberNames.insert(memName).second) {
+            error("Duplicate member '" + memName + "' in struct '" + tag + "'");
+            return nullptr;
+        }
+
+        bool unusedUnsized = false;
+        if (!parseArrayDimensions(*this, memType, /*allowUnsized=*/false, unusedUnsized)) {
+            return nullptr;
+        }
+
+        if (isAtEnd()) {
+            error("Expected ';' after struct member '" + memName + "'");
+            return nullptr;
+        }
+
+        if (check(TokenType::Operator) && peek().lexeme == "=") {
+            error("Struct member '" + memName + "' cannot have an initializer");
+            return nullptr;
+        }
+
+        if (check(TokenType::Punctuation) && peek().lexeme == ":") {
+            error("Bit-field syntax is not supported in struct member '" + memName + "'");
+            return nullptr;
+        }
+
+        if (check(TokenType::Punctuation) && peek().lexeme == ",") {
+            error("Multiple declarators in a single struct member declaration are not supported");
+            return nullptr;
+        }
+
+        if (!check(TokenType::Punctuation) || peek().lexeme != ";") {
+            error("Expected ';' after struct member '" + memName + "'");
+            return nullptr;
+        }
+        advance(); // consume ';'
+
+        members.push_back(StructMember{std::move(memName), std::move(memType)});
+        memberLocs.push_back(memSpecs.loc);
+    }
+
+    if (isAtEnd() || !check(TokenType::Punctuation) || peek().lexeme != "}") {
+        error("Expected '}' to close struct '" + tag + "'");
+        return nullptr;
+    }
+    advance(); // consume '}'
+
+    if (isAtEnd()) {
+        error("Expected ';' after struct '" + tag + "' definition");
+        return nullptr;
+    }
+
+    if (check(TokenType::Identifier)) {
+        error("Struct variable declarators after '}' are not supported (expected ';')");
+        return nullptr;
+    }
+
+    if (!check(TokenType::Punctuation) || peek().lexeme != ";") {
+        error("Expected ';' after struct '" + tag + "' definition");
+        return nullptr;
+    }
+    advance(); // consume ';'
+
+    auto structType = Type::getStruct(tag, std::move(members));
+    if (!structType) {
+        error("Invalid struct '" + tag + "' definition");
+        return nullptr;
+    }
+
+    return std::make_unique<StructDecl>(std::move(structType), std::move(memberLocs), structLoc);
+}
+
+// =============================================================================
 // Parser::parseProgram()
 // =============================================================================
 std::unique_ptr<Program> Parser::parseProgram() {
     auto program = std::make_unique<Program>();
     while (!isAtEnd()) {
-        auto decl = parseDeclaration();
+        std::unique_ptr<Statement> decl;
+        if (check(TokenType::Keyword) && peek().lexeme == "struct") {
+            decl = parseStructDeclaration();
+        } else {
+            decl = parseDeclaration();
+        }
         if (!decl) {
             if (!hasError()) {
                 error("Unexpected token in translation unit: '" + peek().lexeme + "'");

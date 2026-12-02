@@ -3,8 +3,10 @@
 #include "lexer/token.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 // =============================================================================
 // TypeKind — CForge Type Classification (Day 36)
@@ -23,9 +25,9 @@ enum class TypeKind {
     Double,
     Array,
     Pointer,
+    Struct,
     // Future kinds:
     // Function,
-    // Struct,
     // Union,
     // Enum,
 };
@@ -40,6 +42,8 @@ enum class TypeKind {
 //
 class ArrayType;
 class PointerType;
+class StructType;
+struct StructMember;
 
 class Type {
 public:
@@ -62,6 +66,7 @@ public:
     bool isDouble() const { return m_kind == TypeKind::Double; }
     bool isArray() const { return m_kind == TypeKind::Array; }
     bool isPointer() const { return m_kind == TypeKind::Pointer; }
+    bool isStruct() const { return m_kind == TypeKind::Struct; }
     bool isUnknown() const { return m_kind == TypeKind::Unknown; }
 
     // Category queries
@@ -97,6 +102,12 @@ public:
     static std::shared_ptr<PointerType> getPointer(std::shared_ptr<Type> pointeeType,
                                                    bool isConst = false,
                                                    bool isVolatile = false);
+
+    // Struct type factory (Day 64)
+    static std::shared_ptr<StructType> getStruct(std::string tag,
+                                                 std::vector<StructMember> members,
+                                                 bool isConst = false,
+                                                 bool isVolatile = false);
 
     // Factory by TypeKind or keyword/token
     static std::shared_ptr<Type> getPrimitive(TypeKind kind, bool isConst = false, bool isVolatile = false);
@@ -209,6 +220,71 @@ public:
 
 private:
     std::shared_ptr<Type> m_pointeeType;
+    std::string m_cachedString;
+};
+
+// =============================================================================
+// StructMember & StructType — Concrete Class for C Struct Types (Day 64)
+// =============================================================================
+//
+// Represents a named struct type with ordered member definitions.
+// ABI-dependent memory layout (alignment, padding, offsets, total byte size)
+// is intentionally deferred beyond Day 64: hasComputedLayout() returns false,
+// trySizeInBytes() returns false, and size() returns 0 so callers never treat
+// an uncomputed struct layout as a completed object size.
+//
+struct StructMember {
+    std::string name;
+    std::shared_ptr<Type> type;
+};
+
+class StructType : public Type {
+public:
+    StructType(std::string tag,
+               std::vector<StructMember> members,
+               bool isConst = false,
+               bool isVolatile = false);
+    ~StructType() override = default;
+
+    // Struct tag and per-definition identity
+    const std::string& tag() const noexcept { return m_tag; }
+    std::uint64_t identityId() const noexcept { return m_identityId; }
+
+    // Ordered member accessors
+    std::size_t memberCount() const noexcept { return m_members.size(); }
+    const std::vector<StructMember>& members() const noexcept { return m_members; }
+    const StructMember* member(std::size_t index) const noexcept;
+    const StructMember* findMember(const std::string& memberName) const noexcept;
+    bool hasMember(const std::string& memberName) const noexcept;
+
+    // Deferred ABI layout contract
+    bool hasComputedLayout() const noexcept { return false; }
+    bool trySizeInBytes(std::size_t& outSize) const noexcept;
+    std::size_t size() const override;
+
+    // String representations
+    std::string toString() const override;
+    const char* name() const override;
+
+    // Structural / nominal identity comparison preserving qualifier variants
+    bool equals(const Type& other) const override;
+
+    // Qualifier transformation helpers (preserve struct definition identity)
+    std::shared_ptr<Type> withConst(bool isConst = true) const override;
+    std::shared_ptr<Type> withVolatile(bool isVolatile = true) const override;
+
+private:
+    struct PreserveIdentityTag {};
+    StructType(PreserveIdentityTag,
+               std::uint64_t identityId,
+               std::string tag,
+               std::vector<StructMember> members,
+               bool isConst,
+               bool isVolatile);
+
+    std::uint64_t m_identityId{0};
+    std::string m_tag;
+    std::vector<StructMember> m_members;
     std::string m_cachedString;
 };
 

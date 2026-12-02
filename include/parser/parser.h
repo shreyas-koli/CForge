@@ -51,6 +51,12 @@ public:
     std::unique_ptr<VarDecl> parseVarDecl();
     std::unique_ptr<VarDecl> parseVariableDeclaration();
 
+    // Struct definition parsing (Day 64)
+    // Grammar:
+    //   struct-declaration:
+    //       'struct' identifier '{' struct-member-declaration+ '}' ';'
+    std::unique_ptr<StructDecl> parseStructDeclaration();
+
     // Statement parsing (Day 28)
     // Entry point for statement parsing. Currently parses compound statements.
     std::unique_ptr<Statement> parseStatement();

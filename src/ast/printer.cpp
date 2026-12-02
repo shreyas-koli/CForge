@@ -16,6 +16,7 @@
 #include "ast/literal_expression.h"
 #include "ast/program.h"
 #include "ast/return_stmt.h"
+#include "ast/struct_decl.h"
 #include "ast/unary_expr.h"
 #include "ast/variable_declaration.h"
 #include "ast/var_decl.h"
@@ -51,6 +52,8 @@ void ASTPrinter::printNode(std::ostream& out, const ASTNode* node, int level) co
         printProgram(out, prog, level);
     } else if (auto* fn = dynamic_cast<const Function*>(node)) {
         printFunction(out, fn, level);
+    } else if (auto* sd = dynamic_cast<const StructDecl*>(node)) {
+        printStructDecl(out, sd, level);
     } else if (auto* var = dynamic_cast<const VariableDeclaration*>(node)) {
         printVariableDeclaration(out, var, level);
     } else if (auto* vd = dynamic_cast<const VarDecl*>(node)) {
@@ -129,6 +132,15 @@ void ASTPrinter::printFunction(std::ostream& out, const Function* fn, int level)
                 printNode(out, stmt.get(), level + 2);
             }
         }
+    }
+}
+
+void ASTPrinter::printStructDecl(std::ostream& out, const StructDecl* sd, int level) const {
+    out << makeIndent(level) << "StructDecl: struct " << sd->tag() << "\n";
+    for (const auto& member : sd->members()) {
+        out << makeIndent(level + 1)
+            << (member.type ? member.type->toString() : "<unknown>")
+            << " " << member.name << "\n";
     }
 }
 

@@ -1,8 +1,10 @@
 #include "types/type.h"
 
 #include <array>
+#include <atomic>
 #include <limits>
 #include <unordered_map>
+#include <unordered_set>
 
 // =============================================================================
 // Canonical Flyweight Singletons for Primitive Types (Day 36, Day 38, Day 42)
@@ -219,6 +221,7 @@ const char* typeKindName(TypeKind kind) {
         case TypeKind::Double:  return "double";
         case TypeKind::Array:   return "array";
         case TypeKind::Pointer: return "pointer";
+        case TypeKind::Struct:  return "struct";
         default:                return "<unknown>";
     }
 }
@@ -496,4 +499,192 @@ std::shared_ptr<PointerType> Type::getPointer(std::shared_ptr<Type> pointeeType,
                                               bool isConst,
                                               bool isVolatile) {
     return std::make_shared<PointerType>(std::move(pointeeType), isConst, isVolatile);
+}
+
+// =============================================================================
+// StructType Implementation (Day 64)
+// =============================================================================
+
+static std::uint64_t nextStructIdentityId() noexcept {
+    static std::atomic<std::uint64_t> counter{1};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+static std::string buildStructString(const std::string& tag,
+                                     bool isConst,
+                                     bool isVolatile) {
+    std::string result;
+    if (isConst && isVolatile) {
+        result = "const volatile ";
+    } else if (isConst) {
+        result = "const ";
+    } else if (isVolatile) {
+        result = "volatile ";
+    }
+    result += "struct ";
+    result += tag.empty() ? "<anonymous>" : tag;
+    return result;
+}
+
+static bool isValidStructMemberType(const Type* type) {
+    if (!type || type->isUnknown() || type->isVoid() || type->isStruct()) {
+        return false;
+    }
+
+    const Type* cur = type;
+    while (cur) {
+        if (cur->isUnknown()) {
+            return false;
+        }
+        if (cur->isArray()) {
+            const auto* arr = dynamic_cast<const ArrayType*>(cur);
+            if (!arr || !arr->hasValidSize()) {
+                return false;
+            }
+            cur = arr->elementType();
+            while (cur && cur->isArray()) {
+                const auto* innerArr = dynamic_cast<const ArrayType*>(cur);
+                if (!innerArr) {
+                    return false;
+                }
+                cur = innerArr->elementType();
+            }
+            continue;
+        }
+        if (cur->isPointer()) {
+            const auto* ptr = dynamic_cast<const PointerType*>(cur);
+            if (!ptr || !ptr->pointeeType()) {
+                return false;
+            }
+            cur = ptr->pointeeType();
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+StructType::StructType(std::string tag,
+                       std::vector<StructMember> members,
+                       bool isConst,
+                       bool isVolatile)
+    : Type(TypeKind::Struct, isConst, isVolatile)
+    , m_identityId(nextStructIdentityId())
+    , m_tag(std::move(tag))
+    , m_members(std::move(members))
+    , m_cachedString(buildStructString(m_tag, isConst, isVolatile)) {
+}
+
+StructType::StructType(PreserveIdentityTag,
+                       std::uint64_t identityId,
+                       std::string tag,
+                       std::vector<StructMember> members,
+                       bool isConst,
+                       bool isVolatile)
+    : Type(TypeKind::Struct, isConst, isVolatile)
+    , m_identityId(identityId)
+    , m_tag(std::move(tag))
+    , m_members(std::move(members))
+    , m_cachedString(buildStructString(m_tag, isConst, isVolatile)) {
+}
+
+const StructMember* StructType::member(std::size_t index) const noexcept {
+    return index < m_members.size() ? &m_members[index] : nullptr;
+}
+
+const StructMember* StructType::findMember(const std::string& memberName) const noexcept {
+    for (const auto& m : m_members) {
+        if (m.name == memberName) {
+            return &m;
+        }
+    }
+    return nullptr;
+}
+
+bool StructType::hasMember(const std::string& memberName) const noexcept {
+    return findMember(memberName) != nullptr;
+}
+
+bool StructType::trySizeInBytes(std::size_t& outSize) const noexcept {
+    outSize = 0;
+    return false;
+}
+
+std::size_t StructType::size() const {
+    return 0;
+}
+
+std::string StructType::toString() const {
+    return m_cachedString;
+}
+
+const char* StructType::name() const {
+    return m_cachedString.c_str();
+}
+
+bool StructType::equals(const Type& other) const {
+    if (this == &other) {
+        return true;
+    }
+    if (other.kind() != TypeKind::Struct) {
+        return false;
+    }
+    const auto* otherStruct = dynamic_cast<const StructType*>(&other);
+    if (!otherStruct) {
+        return false;
+    }
+    if (m_identityId != otherStruct->m_identityId ||
+        m_tag != otherStruct->m_tag ||
+        isConst() != otherStruct->isConst() ||
+        isVolatile() != otherStruct->isVolatile() ||
+        m_members.size() != otherStruct->m_members.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < m_members.size(); ++i) {
+        if (m_members[i].name != otherStruct->m_members[i].name) {
+            return false;
+        }
+        if (!m_members[i].type && !otherStruct->m_members[i].type) {
+            continue;
+        }
+        if (!m_members[i].type || !otherStruct->m_members[i].type) {
+            return false;
+        }
+        if (!m_members[i].type->equals(*otherStruct->m_members[i].type)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::shared_ptr<Type> StructType::withConst(bool isConst) const {
+    return std::shared_ptr<StructType>(
+        new StructType(PreserveIdentityTag{}, m_identityId, m_tag, m_members, isConst, isVolatile()));
+}
+
+std::shared_ptr<Type> StructType::withVolatile(bool isVolatile) const {
+    return std::shared_ptr<StructType>(
+        new StructType(PreserveIdentityTag{}, m_identityId, m_tag, m_members, isConst(), isVolatile));
+}
+
+std::shared_ptr<StructType> Type::getStruct(std::string tag,
+                                            std::vector<StructMember> members,
+                                            bool isConst,
+                                            bool isVolatile) {
+    if (tag.empty() || members.empty()) {
+        return nullptr;
+    }
+
+    std::unordered_set<std::string> seenNames;
+    seenNames.reserve(members.size());
+    for (const auto& member : members) {
+        if (member.name.empty() || !isValidStructMemberType(member.type.get())) {
+            return nullptr;
+        }
+        if (!seenNames.insert(member.name).second) {
+            return nullptr;
+        }
+    }
+
+    return std::make_shared<StructType>(std::move(tag), std::move(members), isConst, isVolatile);
 }

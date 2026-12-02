@@ -14,6 +14,7 @@
 #include "ast/expression.h"
 #include "ast/program.h"
 #include "ast/function.h"
+#include "ast/struct_decl.h"
 #include "ast/variable_declaration.h"
 #include "ast/var_decl.h"
 #include "ast/decl.h"

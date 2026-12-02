@@ -100,6 +100,10 @@ static bool isValidPointeeType(const Type* type) {
             type = ptr->pointeeType();
             continue;
         }
+        if (type->isStruct()) {
+            const auto* st = dynamic_cast<const StructType*>(type);
+            return st && !st->tag().empty() && !st->members().empty();
+        }
         return true;
     }
     return false;

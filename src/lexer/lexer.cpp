@@ -104,6 +104,7 @@ TokenType lookupKeyword(const std::string& text) {
         {"static",   TokenType::Keyword},
         {"extern",   TokenType::Keyword},
         {"register", TokenType::Keyword},
+        {"struct",   TokenType::Keyword},
     };
 
     auto it = keywords.find(text);

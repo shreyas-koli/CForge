@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ast/function.h"
+#include "ast/struct_decl.h"
 #include "ast/variable_declaration.h"
 #include "ast/var_decl.h"
 
