@@ -19,6 +19,7 @@
 #include "ast/var_decl.h"
 #include "ast/decl.h"
 #include "ast/literal_expression.h"
+#include "ast/member_access_expr.h"
 #include "ast/identifier_expression.h"
 #include "ast/index_expr.h"
 #include "ast/binary_expr.h"

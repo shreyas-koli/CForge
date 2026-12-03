@@ -1,6 +1,7 @@
 #include "parser/parser.h"
 #include "ast/call_expr.h"
 #include "ast/index_expr.h"
+#include "ast/member_access_expr.h"
 
 // =============================================================================
 // parseExpression() & parseBinaryExpression() — Day 15 & Day 16
@@ -153,6 +154,19 @@ std::unique_ptr<Expression> Parser::parseUnary() {
 
             SourceLocation loc = expr ? expr->location() : makeLocation(openBracket);
             expr = std::make_unique<IndexExpr>(std::move(expr), std::move(index), loc);
+        } else if (check(TokenType::Punctuation) && peek().lexeme == ".") {
+            Token dotToken = advance(); // consume '.'
+            if (isAtEnd() || !check(TokenType::Identifier)) {
+                error("Expected member identifier after '.'");
+                return nullptr;
+            }
+            Token memberTok = advance();
+            SourceLocation loc = expr ? expr->location() : makeLocation(dotToken);
+            expr = std::make_unique<MemberAccessExpr>(
+                std::move(expr),
+                memberTok.lexeme,
+                loc,
+                makeLocation(memberTok));
         } else {
             break;
         }

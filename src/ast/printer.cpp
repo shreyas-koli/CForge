@@ -13,6 +13,7 @@
 #include "ast/identifier_expression.h"
 #include "ast/if_stmt.h"
 #include "ast/index_expr.h"
+#include "ast/member_access_expr.h"
 #include "ast/literal_expression.h"
 #include "ast/program.h"
 #include "ast/return_stmt.h"
@@ -86,6 +87,8 @@ void ASTPrinter::printNode(std::ostream& out, const ASTNode* node, int level) co
         printCall(out, call, level);
     } else if (auto* idx = dynamic_cast<const IndexExpr*>(node)) {
         printIndex(out, idx, level);
+    } else if (auto* ma = dynamic_cast<const MemberAccessExpr*>(node)) {
+        printMemberAccess(out, ma, level);
     } else if (auto* lit = dynamic_cast<const LiteralExpression*>(node)) {
         printLiteral(out, lit, level);
     } else if (auto* id = dynamic_cast<const IdentifierExpression*>(node)) {
@@ -228,6 +231,13 @@ void ASTPrinter::printIndex(std::ostream& out, const IndexExpr* idx, int level) 
     printNode(out, idx->base(), level + 2);
     out << makeIndent(level + 1) << "Index:\n";
     printNode(out, idx->index(), level + 2);
+}
+
+void ASTPrinter::printMemberAccess(std::ostream& out, const MemberAccessExpr* ma, int level) const {
+    out << makeIndent(level) << "MemberAccessExpr\n";
+    out << makeIndent(level + 1) << "Member: " << ma->memberName() << "\n";
+    out << makeIndent(level + 1) << "Base:\n";
+    printNode(out, ma->base(), level + 2);
 }
 
 void ASTPrinter::printConditional(std::ostream& out, const ConditionalExpr* cond, int level) const {

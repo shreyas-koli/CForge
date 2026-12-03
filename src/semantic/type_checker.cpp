@@ -158,6 +158,9 @@ static bool isLvalueExpr(const Expression* expr) {
     if (const auto* un = dynamic_cast<const UnaryExpr*>(expr)) {
         return un->op() == "*";
     }
+    if (const auto* ma = dynamic_cast<const MemberAccessExpr*>(expr)) {
+        return ma->base() && isLvalueExpr(ma->base());
+    }
     return false;
 }
 
@@ -249,6 +252,9 @@ std::shared_ptr<Type> TypeChecker::inferType(const Expression& expr) {
     }
     if (const auto* idx = dynamic_cast<const IndexExpr*>(&expr)) {
         return inferIndex(*idx);
+    }
+    if (const auto* ma = dynamic_cast<const MemberAccessExpr*>(&expr)) {
+        return inferMemberAccess(*ma);
     }
     if (const auto* assign = dynamic_cast<const AssignExpr*>(&expr)) {
         return inferAssign(*assign);
@@ -587,6 +593,83 @@ std::shared_ptr<Type> TypeChecker::inferIndex(const IndexExpr& idx) {
     }
 
     return ptrType->pointeeTypeShared();
+}
+
+std::shared_ptr<Type> TypeChecker::inferMemberAccess(const MemberAccessExpr& expr) {
+    if (!expr.base()) {
+        return nullptr;
+    }
+
+    auto baseType = inferType(*expr.base());
+    if (!baseType) {
+        // Preserve diagnostics already emitted for invalid base subexpressions, or avoid
+        // cascading diagnostics when the base is an undeclared identifier.
+        return nullptr;
+    }
+
+    SourceLocation diagLoc = expr.memberLocation().hasLocation()
+        ? expr.memberLocation()
+        : expr.location();
+
+    if (!baseType->isStruct()) {
+        reportError("member reference base type '" + baseType->toString() + "' is not a structure",
+                    diagLoc);
+        return nullptr;
+    }
+
+    const auto* structType = dynamic_cast<const StructType*>(baseType.get());
+    if (!structType) {
+        reportError("malformed struct type representation", expr.location());
+        return nullptr;
+    }
+
+    const std::string structLabel = structType->tag().empty()
+        ? structType->toString()
+        : ("struct " + structType->tag());
+
+    const StructMember* member = structType->findMember(expr.memberName());
+    if (!member) {
+        reportError("'" + structLabel + "' has no member named '" + expr.memberName() + "'",
+                    diagLoc, expr.memberName());
+        return nullptr;
+    }
+
+    if (!member->type || member->type->isUnknown()) {
+        reportError("member '" + expr.memberName() + "' in '" + structLabel + "' has invalid type",
+                    diagLoc, expr.memberName());
+        return nullptr;
+    }
+
+    if (member->type->isArray()) {
+        const auto* arrType = dynamic_cast<const ArrayType*>(member->type.get());
+        if (!arrType || !arrType->hasValidSize()) {
+            reportError("member '" + expr.memberName() + "' in '" + structLabel + "' has invalid array type",
+                        diagLoc, expr.memberName());
+            return nullptr;
+        }
+    }
+
+    std::shared_ptr<Type> result = member->type;
+    if (baseType->isConst() && !result->isConst()) {
+        auto qualified = result->withConst(true);
+        if (!qualified) {
+            reportError("failed to apply 'const' qualifier to member '" + expr.memberName() + "'",
+                        diagLoc, expr.memberName());
+            return nullptr;
+        }
+        result = std::move(qualified);
+    }
+    if (baseType->isVolatile() && !result->isVolatile()) {
+        auto qualified = result->withVolatile(true);
+        if (!qualified) {
+            reportError("failed to apply 'volatile' qualifier to member '" + expr.memberName() + "'",
+                        diagLoc, expr.memberName());
+            return nullptr;
+        }
+        result = std::move(qualified);
+    }
+
+    return result;
 }
 
 std::shared_ptr<Type> TypeChecker::inferAssign(const AssignExpr& assign) {

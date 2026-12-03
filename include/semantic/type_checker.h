@@ -13,6 +13,7 @@
 #include "ast/identifier_expression.h"
 #include "ast/if_stmt.h"
 #include "ast/index_expr.h"
+#include "ast/member_access_expr.h"
 #include "ast/literal_expression.h"
 #include "ast/program.h"
 #include "ast/return_stmt.h"
@@ -85,6 +86,7 @@ public:
     std::shared_ptr<Type> inferBinary(const BinaryExpr& bin);
     std::shared_ptr<Type> inferUnary(const UnaryExpr& unary);
     std::shared_ptr<Type> inferIndex(const IndexExpr& idx);
+    std::shared_ptr<Type> inferMemberAccess(const MemberAccessExpr& expr);
     std::shared_ptr<Type> inferAssign(const AssignExpr& assign);
     std::shared_ptr<Type> inferConditional(const ConditionalExpr& cond);
     std::shared_ptr<Type> inferCall(const CallExpr& call);

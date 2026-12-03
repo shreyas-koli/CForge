@@ -8,6 +8,7 @@
 #include "ast/if_stmt.h"
 #include "ast/index_expr.h"
 #include "ast/literal_expression.h"
+#include "ast/member_access_expr.h"
 #include "ast/return_stmt.h"
 #include "ast/unary_expr.h"
 #include "ast/while_stmt.h"
@@ -479,6 +480,9 @@ bool CallChecker::checkExpression(const Expression& expr) {
         if (idx->base() && !checkExpression(*idx->base())) ok = false;
         if (idx->index() && !checkExpression(*idx->index())) ok = false;
         return ok;
+    }
+    if (const auto* member = dynamic_cast<const MemberAccessExpr*>(&expr)) {
+        return member->base() ? checkExpression(*member->base()) : true;
     }
     return true;
 }

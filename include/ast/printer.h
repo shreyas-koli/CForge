@@ -17,6 +17,7 @@ class UnaryExpr;
 class AssignExpr;
 class CallExpr;
 class IndexExpr;
+class MemberAccessExpr;
 class ConditionalExpr;
 class CompoundStmt;
 class IfStmt;
@@ -65,6 +66,7 @@ private:
     void printUnary(std::ostream& out, const UnaryExpr* un, int level) const;
     void printCall(std::ostream& out, const CallExpr* call, int level) const;
     void printIndex(std::ostream& out, const IndexExpr* idx, int level) const;
+    void printMemberAccess(std::ostream& out, const MemberAccessExpr* ma, int level) const;
     void printAssign(std::ostream& out, const AssignExpr* assign, int level) const;
     void printConditional(std::ostream& out, const ConditionalExpr* cond, int level) const;
     void printCompound(std::ostream& out, const CompoundStmt* compound, int level) const;

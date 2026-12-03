@@ -1,6 +1,7 @@
 #include "semantic/checks/undeclared.h"
 #include "ast/call_expr.h"
 #include "ast/index_expr.h"
+#include "ast/member_access_expr.h"
 
 // =============================================================================
 // UndeclaredChecker Implementation (Day 48)
@@ -247,6 +248,10 @@ bool UndeclaredChecker::checkExpression(const Expression& expr) {
             ok = false;
         }
         return ok;
+    }
+    if (const auto* member = dynamic_cast<const MemberAccessExpr*>(&expr)) {
+        // Traverse only the base expression; member name belongs to struct namespace.
+        return member->base() ? checkExpression(*member->base()) : true;
     }
     // LiteralExpression contains no identifiers
     return true;

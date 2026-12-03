@@ -40,6 +40,7 @@ add_executable(cforge
     src/ast/identifier_expression.cpp
     src/ast/call_expr.cpp
     src/ast/index_expr.cpp
+    src/ast/member_access_expr.cpp
     src/ast/assign_expr.cpp
     src/ast/conditional_expr.cpp
     src/ast/binary_expr.cpp
@@ -128,6 +129,8 @@ add_executable(cforge_tests
     tests/types/test_struct_type.cpp
     tests/parser/test_struct_declaration.cpp
     tests/parser/test_struct_object.cpp
+    tests/parser/test_member_access.cpp
+    tests/semantic/test_member_access.cpp
     tests/semantic/test_symbol_table.cpp
     tests/semantic/test_scope_management.cpp
     tests/semantic/test_redeclaration.cpp
@@ -163,6 +166,7 @@ add_executable(cforge_tests
     src/ast/identifier_expression.cpp
     src/ast/call_expr.cpp
     src/ast/index_expr.cpp
+    src/ast/member_access_expr.cpp
     src/ast/assign_expr.cpp
     src/ast/conditional_expr.cpp
     src/ast/binary_expr.cpp
