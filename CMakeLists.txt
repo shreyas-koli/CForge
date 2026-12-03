@@ -127,6 +127,7 @@ add_executable(cforge_tests
     tests/types/test_phase5_integration.cpp
     tests/types/test_struct_type.cpp
     tests/parser/test_struct_declaration.cpp
+    tests/parser/test_struct_object.cpp
     tests/semantic/test_symbol_table.cpp
     tests/semantic/test_scope_management.cpp
     tests/semantic/test_redeclaration.cpp

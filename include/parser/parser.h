@@ -4,8 +4,10 @@
 #include "lexer/lexer.h"
 #include "lexer/token.h"
 
+#include <cstddef>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // =============================================================================
@@ -161,6 +163,10 @@ public:
     // or nullptr cleanly without consuming tokens if current token is not a primary expression.
     std::unique_ptr<Expression> parsePrimary();
 
+    // Struct tag resolution within the parser's translation-unit environment (Day 65)
+    std::shared_ptr<StructType> lookupStructTag(const std::string& tag) const;
+    bool hasStructTag(const std::string& tag) const;
+
     // Parser State & Lookahead Helpers
     bool isAtEnd() const;
     const Token& peek() const;
@@ -182,4 +188,5 @@ private:
     bool m_hasError{false};
     std::string m_errorMessage;
     std::string m_filename{};
+    std::unordered_map<std::string, std::shared_ptr<StructType>> m_structTags;
 };

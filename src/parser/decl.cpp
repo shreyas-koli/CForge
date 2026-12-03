@@ -19,7 +19,7 @@
 // =============================================================================
 
 static bool isTypeSpecifier(const Token& tok) {
-    return isPrimitiveTypeToken(tok);
+    return isPrimitiveTypeToken(tok) || (tok.type == TokenType::Keyword && tok.lexeme == "struct");
 }
 
 static bool isStorageClassSpecifier(const Token& tok) {
@@ -46,15 +46,31 @@ struct DeclSpecifiers {
     bool isConst{false};
     bool isVolatile{false};
     TypeKind typeKind{TypeKind::Unknown};
+    std::shared_ptr<StructType> structType;
     SourceLocation loc;
     bool hasLoc{false};
     bool hasType{false};
     Token lastSpecifierTok;
 };
 
+static std::shared_ptr<Type> buildSpecifierType(const DeclSpecifiers& specs) {
+    if (specs.structType) {
+        std::shared_ptr<Type> result = specs.structType;
+        if (specs.isConst) {
+            result = result->withConst(true);
+        }
+        if (specs.isVolatile && result) {
+            result = result->withVolatile(true);
+        }
+        return result;
+    }
+    return getPrimitiveType(specs.typeKind, specs.isConst, specs.isVolatile);
+}
+
 static bool parseDeclarationSpecifiers(Parser& parser, DeclSpecifiers& specs,
                                        bool allowStorageClass = true,
-                                       bool allowRegisterOnly = false) {
+                                       bool allowRegisterOnly = false,
+                                       bool allowStructSpecifier = false) {
     while (!parser.isAtEnd()) {
         const Token& tok = parser.peek();
         if (tok.type != TokenType::Keyword) {
@@ -120,7 +136,38 @@ static bool parseDeclarationSpecifiers(Parser& parser, DeclSpecifiers& specs,
             continue;
         }
 
-        // 3. Type specifier
+        // 3. Struct type specifier (Day 65)
+        if (tok.lexeme == "struct") {
+            if (!allowStructSpecifier) {
+                break;
+            }
+            if (specs.hasType) {
+                parser.error("Cannot combine with previous type specifier '" + typeKindToString(specs.typeKind) + "'");
+                return false;
+            }
+            Token structTok = parser.advance();
+            if (!specs.hasLoc) {
+                specs.loc = parser.makeLocation(structTok);
+                specs.hasLoc = true;
+            }
+            if (parser.isAtEnd() || !parser.check(TokenType::Identifier)) {
+                parser.error("Expected struct tag identifier after 'struct'");
+                return false;
+            }
+            Token tagTok = parser.advance();
+            auto resolvedStruct = parser.lookupStructTag(tagTok.lexeme);
+            if (!resolvedStruct) {
+                parser.error("Undefined struct 'struct " + tagTok.lexeme + "'");
+                return false;
+            }
+            specs.hasType = true;
+            specs.typeKind = TypeKind::Struct;
+            specs.structType = std::move(resolvedStruct);
+            specs.lastSpecifierTok = tagTok;
+            continue;
+        }
+
+        // 4. Primitive type specifier
         if (isPrimitiveTypeToken(tok)) {
             if (specs.hasType) {
                 parser.error("Cannot combine with previous type specifier '" + typeKindToString(specs.typeKind) + "'");
@@ -264,6 +311,13 @@ static bool parseArrayDimensions(Parser& parser,
     // Construct nested ArrayType from innermost dimension outward so that
     // the outermost dimension (dims[0]) becomes the outermost ArrayType.
     for (auto it = dims.rbegin(); it != dims.rend(); ++it) {
+        if (type && type->isStruct()) {
+            const auto* st = static_cast<const StructType*>(type.get());
+            if (!st->hasComputedLayout()) {
+                parser.error("Cannot declare array of struct type '" + type->toString() + "' without computed layout");
+                return false;
+            }
+        }
         type = Type::getArray(std::move(type), *it);
         if (!type) {
             parser.error("Array size in bytes exceeds maximum representable size");
@@ -525,11 +579,12 @@ std::unique_ptr<VarDecl> Parser::parseVarDecl() {
     }
 
     DeclSpecifiers specs;
-    if (!parseDeclarationSpecifiers(*this, specs, /*allowStorageClass=*/true, /*allowRegisterOnly=*/false)) {
+    if (!parseDeclarationSpecifiers(*this, specs, /*allowStorageClass=*/true, /*allowRegisterOnly=*/false,
+                                    /*allowStructSpecifier=*/true)) {
         return nullptr;
     }
 
-    auto type = getPrimitiveType(specs.typeKind, specs.isConst, specs.isVolatile);
+    auto type = buildSpecifierType(specs);
 
     parsePointerDeclarators(*this, type);
 
@@ -550,6 +605,11 @@ std::unique_ptr<VarDecl> Parser::parseVarDecl() {
 
     std::unique_ptr<Expression> initializer = nullptr;
     if (!isAtEnd() && check(TokenType::Operator) && peek().lexeme == "=") {
+        if (type && type->isStruct()) {
+            error("Struct initialization is not supported");
+            return nullptr;
+        }
+
         const bool isSingleDimArray = type && type->isArray() &&
             static_cast<const ArrayType*>(type.get())->elementType() &&
             !static_cast<const ArrayType*>(type.get())->elementType()->isArray();
@@ -695,6 +755,11 @@ std::unique_ptr<StructDecl> Parser::parseStructDeclaration() {
     }
     advance(); // consume '{'
 
+    if (m_structTags.find(tag) != m_structTags.end()) {
+        error("Redefinition of 'struct " + tag + "'");
+        return nullptr;
+    }
+
     if (isAtEnd()) {
         error("Expected '}' to close struct '" + tag + "'");
         return nullptr;
@@ -800,7 +865,57 @@ std::unique_ptr<StructDecl> Parser::parseStructDeclaration() {
         return nullptr;
     }
 
+    m_structTags.emplace(tag, structType);
     return std::make_unique<StructDecl>(std::move(structType), std::move(memberLocs), structLoc);
+}
+
+std::shared_ptr<StructType> Parser::lookupStructTag(const std::string& tag) const {
+    auto it = m_structTags.find(tag);
+    return it != m_structTags.end() ? it->second : nullptr;
+}
+
+bool Parser::hasStructTag(const std::string& tag) const {
+    return m_structTags.find(tag) != m_structTags.end();
+}
+
+enum class TopLevelStructKind {
+    None,
+    DefinitionOrUnsupported,
+    ObjectDeclaration,
+};
+
+static TopLevelStructKind classifyTopLevelStruct(const Parser& parser) {
+    std::size_t qOffset = 0;
+    while (isTypeQualifier(parser.peekAt(qOffset)) || isStorageClassSpecifier(parser.peekAt(qOffset))) {
+        qOffset++;
+    }
+
+    const Token& kw = parser.peekAt(qOffset);
+    if (kw.type != TokenType::Keyword || kw.lexeme != "struct") {
+        return TopLevelStructKind::None;
+    }
+
+    // Leading qualifiers/storage class before 'struct' (e.g. 'const struct Student cs;')
+    // indicate a variable declaration rather than a pure struct definition.
+    if (qOffset > 0) {
+        return TopLevelStructKind::ObjectDeclaration;
+    }
+
+    // Leading 'struct' with no qualifiers: distinguish definition/forward-decl vs object declaration.
+    const Token& afterStruct = parser.peekAt(1);
+    if (afterStruct.type != TokenType::Identifier) {
+        return TopLevelStructKind::DefinitionOrUnsupported;
+    }
+
+    const Token& afterTag = parser.peekAt(2);
+    if (afterTag.type == TokenType::Punctuation && (afterTag.lexeme == "{" || afterTag.lexeme == ";")) {
+        return TopLevelStructKind::DefinitionOrUnsupported;
+    }
+    if (afterTag.type == TokenType::Eof || (afterTag.type == TokenType::Punctuation && afterTag.lexeme == "(")) {
+        return TopLevelStructKind::DefinitionOrUnsupported;
+    }
+
+    return TopLevelStructKind::ObjectDeclaration;
 }
 
 // =============================================================================
@@ -810,10 +925,16 @@ std::unique_ptr<Program> Parser::parseProgram() {
     auto program = std::make_unique<Program>();
     while (!isAtEnd()) {
         std::unique_ptr<Statement> decl;
-        if (check(TokenType::Keyword) && peek().lexeme == "struct") {
-            decl = parseStructDeclaration();
-        } else {
-            decl = parseDeclaration();
+        switch (classifyTopLevelStruct(*this)) {
+            case TopLevelStructKind::DefinitionOrUnsupported:
+                decl = parseStructDeclaration();
+                break;
+            case TopLevelStructKind::ObjectDeclaration:
+                decl = parseVarDecl();
+                break;
+            case TopLevelStructKind::None:
+                decl = parseDeclaration();
+                break;
         }
         if (!decl) {
             if (!hasError()) {
