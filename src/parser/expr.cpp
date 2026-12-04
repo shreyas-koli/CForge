@@ -167,6 +167,21 @@ std::unique_ptr<Expression> Parser::parseUnary() {
                 memberTok.lexeme,
                 loc,
                 makeLocation(memberTok));
+        } else if (check(TokenType::Operator) && peek().lexeme == "->") {
+            Token arrowToken = advance(); // consume '->'
+            if (isAtEnd() || !check(TokenType::Identifier)) {
+                error("Expected member identifier after '->'");
+                return nullptr;
+            }
+            Token memberTok = advance();
+            SourceLocation loc = expr ? expr->location() : makeLocation(arrowToken);
+            auto derefExpr = std::make_unique<UnaryExpr>(
+                "*", std::move(expr), makeLocation(arrowToken));
+            expr = std::make_unique<MemberAccessExpr>(
+                std::move(derefExpr),
+                memberTok.lexeme,
+                loc,
+                makeLocation(memberTok));
         } else {
             break;
         }

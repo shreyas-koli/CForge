@@ -131,6 +131,8 @@ add_executable(cforge_tests
     tests/parser/test_struct_object.cpp
     tests/parser/test_member_access.cpp
     tests/semantic/test_member_access.cpp
+    tests/parser/test_arrow_access.cpp
+    tests/semantic/test_arrow_access.cpp
     tests/semantic/test_symbol_table.cpp
     tests/semantic/test_scope_management.cpp
     tests/semantic/test_redeclaration.cpp

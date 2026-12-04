@@ -204,8 +204,8 @@ TEST_CASE("MemberAccess: Group J - Lexer dot/float preservation and parser synta
         CHECK(spaced[4].lexeme == "age");
     }
 
-    SECTION("Malformed dot expressions and deferred arrow syntax fail cleanly") {
-        for (const char* badSrc : {"s.", "s.123", "s.int", "s..age", ".age", "s.+", "s.;", "s.(", "p->age"}) {
+    SECTION("Malformed dot expressions fail cleanly") {
+        for (const char* badSrc : {"s.", "s.123", "s.int", "s..age", ".age", "s.+", "s.;", "s.("}) {
             INFO("Source: " << badSrc);
             Parser p = makeParser(badSrc);
             auto expr = p.parseExpression();
