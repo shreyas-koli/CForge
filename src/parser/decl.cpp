@@ -1,6 +1,8 @@
 #include "parser/parser.h"
 #include "ast/function.h"
 #include "ast/struct_decl.h"
+#include "ast/union_decl.h"
+#include "ast/enum_decl.h"
 #include "ast/variable_declaration.h"
 #include "ast/var_decl.h"
 #include "ast/program.h"
@@ -19,7 +21,9 @@
 // =============================================================================
 
 static bool isTypeSpecifier(const Token& tok) {
-    return isPrimitiveTypeToken(tok) || (tok.type == TokenType::Keyword && tok.lexeme == "struct");
+    return isPrimitiveTypeToken(tok) ||
+           (tok.type == TokenType::Keyword &&
+            (tok.lexeme == "struct" || tok.lexeme == "union" || tok.lexeme == "enum"));
 }
 
 static bool isStorageClassSpecifier(const Token& tok) {
@@ -46,7 +50,7 @@ struct DeclSpecifiers {
     bool isConst{false};
     bool isVolatile{false};
     TypeKind typeKind{TypeKind::Unknown};
-    std::shared_ptr<StructType> structType;
+    std::shared_ptr<Type> aggregateType;
     SourceLocation loc;
     bool hasLoc{false};
     bool hasType{false};
@@ -54,8 +58,8 @@ struct DeclSpecifiers {
 };
 
 static std::shared_ptr<Type> buildSpecifierType(const DeclSpecifiers& specs) {
-    if (specs.structType) {
-        std::shared_ptr<Type> result = specs.structType;
+    if (specs.aggregateType) {
+        std::shared_ptr<Type> result = specs.aggregateType;
         if (specs.isConst) {
             result = result->withConst(true);
         }
@@ -67,10 +71,19 @@ static std::shared_ptr<Type> buildSpecifierType(const DeclSpecifiers& specs) {
     return getPrimitiveType(specs.typeKind, specs.isConst, specs.isVolatile);
 }
 
+static const char* tagKindKeyword(TagKind kind) noexcept {
+    switch (kind) {
+        case TagKind::Struct: return "struct";
+        case TagKind::Union:  return "union";
+        case TagKind::Enum:   return "enum";
+    }
+    return "<unknown>";
+}
+
 static bool parseDeclarationSpecifiers(Parser& parser, DeclSpecifiers& specs,
                                        bool allowStorageClass = true,
                                        bool allowRegisterOnly = false,
-                                       bool allowStructSpecifier = false) {
+                                       bool allowTagSpecifier = false) {
     while (!parser.isAtEnd()) {
         const Token& tok = parser.peek();
         if (tok.type != TokenType::Keyword) {
@@ -136,33 +149,50 @@ static bool parseDeclarationSpecifiers(Parser& parser, DeclSpecifiers& specs,
             continue;
         }
 
-        // 3. Struct type specifier (Day 65)
-        if (tok.lexeme == "struct") {
-            if (!allowStructSpecifier) {
+        // 3. Struct, union, and enum tag type specifiers (Day 65, Day 68A, Day 68B)
+        if (tok.lexeme == "struct" || tok.lexeme == "union" || tok.lexeme == "enum") {
+            if (!allowTagSpecifier) {
                 break;
             }
             if (specs.hasType) {
                 parser.error("Cannot combine with previous type specifier '" + typeKindToString(specs.typeKind) + "'");
                 return false;
             }
-            Token structTok = parser.advance();
+            TagKind expectedKind = TagKind::Struct;
+            TypeKind expectedTypeKind = TypeKind::Struct;
+            if (tok.lexeme == "union") {
+                expectedKind = TagKind::Union;
+                expectedTypeKind = TypeKind::Union;
+            } else if (tok.lexeme == "enum") {
+                expectedKind = TagKind::Enum;
+                expectedTypeKind = TypeKind::Enum;
+            }
+            const std::string kwWord = tok.lexeme;
+            Token tagKwTok = parser.advance();
             if (!specs.hasLoc) {
-                specs.loc = parser.makeLocation(structTok);
+                specs.loc = parser.makeLocation(tagKwTok);
                 specs.hasLoc = true;
             }
             if (parser.isAtEnd() || !parser.check(TokenType::Identifier)) {
-                parser.error("Expected struct tag identifier after 'struct'");
+                parser.error("Expected " + kwWord + " tag identifier after '" + kwWord + "'");
                 return false;
             }
             Token tagTok = parser.advance();
-            auto resolvedStruct = parser.lookupStructTag(tagTok.lexeme);
-            if (!resolvedStruct) {
-                parser.error("Undefined struct 'struct " + tagTok.lexeme + "'");
+            TagKind existingKind = expectedKind;
+            auto resolvedTag = parser.lookupTagType(tagTok.lexeme, &existingKind);
+            if (!resolvedTag) {
+                parser.error("Undefined " + kwWord + " '" + kwWord + " " + tagTok.lexeme + "'");
+                return false;
+            }
+            if (existingKind != expectedKind) {
+                parser.error("Tag '" + tagTok.lexeme + "' defined as '" +
+                             std::string(tagKindKeyword(existingKind)) + " " + tagTok.lexeme +
+                             "', not '" + kwWord + "'");
                 return false;
             }
             specs.hasType = true;
-            specs.typeKind = TypeKind::Struct;
-            specs.structType = std::move(resolvedStruct);
+            specs.typeKind = expectedTypeKind;
+            specs.aggregateType = std::move(resolvedTag);
             specs.lastSpecifierTok = tagTok;
             continue;
         }
@@ -311,10 +341,13 @@ static bool parseArrayDimensions(Parser& parser,
     // Construct nested ArrayType from innermost dimension outward so that
     // the outermost dimension (dims[0]) becomes the outermost ArrayType.
     for (auto it = dims.rbegin(); it != dims.rend(); ++it) {
-        if (type && type->isStruct()) {
-            const auto* st = static_cast<const StructType*>(type.get());
-            if (!st->hasComputedLayout()) {
-                parser.error("Cannot declare array of struct type '" + type->toString() + "' without computed layout");
+        if (type && (type->isStruct() || type->isUnion())) {
+            const bool hasLayout = type->isStruct()
+                ? static_cast<const StructType*>(type.get())->hasComputedLayout()
+                : static_cast<const UnionType*>(type.get())->hasComputedLayout();
+            if (!hasLayout) {
+                const std::string kindWord = type->isStruct() ? "struct" : "union";
+                parser.error("Cannot declare array of " + kindWord + " type '" + type->toString() + "' without computed layout");
                 return false;
             }
         }
@@ -609,6 +642,10 @@ std::unique_ptr<VarDecl> Parser::parseVarDecl() {
             error("Struct initialization is not supported");
             return nullptr;
         }
+        if (type && type->isUnion()) {
+            error("Union initialization is not supported");
+            return nullptr;
+        }
 
         const bool isSingleDimArray = type && type->isArray() &&
             static_cast<const ArrayType*>(type.get())->elementType() &&
@@ -699,165 +736,190 @@ std::unique_ptr<VarDecl> Parser::parseVariableDeclaration() {
 }
 
 // =============================================================================
-// Parser::parseStructDeclaration() — Day 64 Struct Definitions
+// Shared Struct / Union Definition Parser Helper (Day 64, Day 68A)
 // =============================================================================
 //
 // Grammar:
-//   struct-declaration:
-//       'struct' identifier '{' struct-member-declaration+ '}' ';'
+//   aggregate-declaration:
+//       ('struct' | 'union') identifier '{' member-declaration+ '}' ';'
 //
-//   struct-member-declaration:
+//   member-declaration:
 //       type-qualifier* primitive-type-specifier type-qualifier*
 //           pointer-declarators? identifier array-dimensions? ';'
 //
-std::unique_ptr<StructDecl> Parser::parseStructDeclaration() {
-    if (isAtEnd() || !check(TokenType::Keyword) || peek().lexeme != "struct") {
-        if (!hasError()) {
-            error("Expected 'struct' keyword");
+template <typename MemberT>
+static bool parseAggregateDefinition(Parser& parser,
+                                     TagKind expectedKind,
+                                     const std::string& kindWord,
+                                     const std::string& kindTitle,
+                                     SourceLocation& outDeclLoc,
+                                     std::string& outTag,
+                                     std::vector<MemberT>& outMembers,
+                                     std::vector<SourceLocation>& outMemberLocs) {
+    if (parser.isAtEnd() || !parser.check(TokenType::Keyword) || parser.peek().lexeme != kindWord) {
+        if (!parser.hasError()) {
+            parser.error("Expected '" + kindWord + "' keyword");
         }
-        return nullptr;
+        return false;
     }
 
-    Token structTok = advance(); // consume 'struct'
-    SourceLocation structLoc = makeLocation(structTok);
+    Token kwTok = parser.advance(); // consume 'struct' or 'union'
+    outDeclLoc = parser.makeLocation(kwTok);
 
-    if (isAtEnd()) {
-        error("Expected struct tag name after 'struct'");
-        return nullptr;
+    if (parser.isAtEnd()) {
+        parser.error("Expected " + kindWord + " tag name after '" + kindWord + "'");
+        return false;
     }
 
-    if (check(TokenType::Punctuation) && peek().lexeme == "{") {
-        error("Anonymous struct declarations are not supported (expected struct tag name)");
-        return nullptr;
+    if (parser.check(TokenType::Punctuation) && parser.peek().lexeme == "{") {
+        parser.error("Anonymous " + kindWord + " declarations are not supported (expected " + kindWord + " tag name)");
+        return false;
     }
 
-    if (!check(TokenType::Identifier)) {
-        error("Expected struct tag identifier after 'struct'");
-        return nullptr;
+    if (!parser.check(TokenType::Identifier)) {
+        parser.error("Expected " + kindWord + " tag identifier after '" + kindWord + "'");
+        return false;
     }
 
-    Token tagTok = advance();
-    std::string tag = tagTok.lexeme;
+    Token tagTok = parser.advance();
+    outTag = tagTok.lexeme;
 
-    if (isAtEnd()) {
-        error("Expected '{' after 'struct " + tag + "'");
-        return nullptr;
+    if (parser.isAtEnd()) {
+        parser.error("Expected '{' after '" + kindWord + " " + outTag + "'");
+        return false;
     }
 
-    if (check(TokenType::Punctuation) && peek().lexeme == ";") {
-        error("Struct forward declarations are not supported (expected '{')");
-        return nullptr;
+    if (parser.check(TokenType::Punctuation) && parser.peek().lexeme == ";") {
+        parser.error(kindTitle + " forward declarations are not supported (expected '{')");
+        return false;
     }
 
-    if (!check(TokenType::Punctuation) || peek().lexeme != "{") {
-        error("Expected '{' after 'struct " + tag + "'");
-        return nullptr;
+    if (!parser.check(TokenType::Punctuation) || parser.peek().lexeme != "{") {
+        parser.error("Expected '{' after '" + kindWord + " " + outTag + "'");
+        return false;
     }
-    advance(); // consume '{'
+    parser.advance(); // consume '{'
 
-    if (m_structTags.find(tag) != m_structTags.end()) {
-        error("Redefinition of 'struct " + tag + "'");
-        return nullptr;
-    }
-
-    if (isAtEnd()) {
-        error("Expected '}' to close struct '" + tag + "'");
-        return nullptr;
-    }
-
-    if (check(TokenType::Punctuation) && peek().lexeme == "}") {
-        error("Empty struct definitions are not supported in struct '" + tag + "'");
-        return nullptr;
+    TagKind existingKind = expectedKind;
+    if (parser.lookupTagType(outTag, &existingKind)) {
+        if (existingKind == expectedKind) {
+            parser.error("Redefinition of '" + kindWord + " " + outTag + "'");
+        } else {
+            parser.error("'" + outTag + "' redeclared as wrong kind of tag (previously declared as '" +
+                         std::string(tagKindKeyword(existingKind)) + " " + outTag + "')");
+        }
+        return false;
     }
 
-    std::vector<StructMember> members;
-    std::vector<SourceLocation> memberLocs;
+    if (parser.isAtEnd()) {
+        parser.error("Expected '}' to close " + kindWord + " '" + outTag + "'");
+        return false;
+    }
+
+    if (parser.check(TokenType::Punctuation) && parser.peek().lexeme == "}") {
+        parser.error("Empty " + kindWord + " definitions are not supported in " + kindWord + " '" + outTag + "'");
+        return false;
+    }
+
     std::unordered_set<std::string> seenMemberNames;
 
-    while (!isAtEnd() && !(check(TokenType::Punctuation) && peek().lexeme == "}")) {
+    while (!parser.isAtEnd() && !(parser.check(TokenType::Punctuation) && parser.peek().lexeme == "}")) {
         DeclSpecifiers memSpecs;
-        if (!parseDeclarationSpecifiers(*this, memSpecs, /*allowStorageClass=*/false, /*allowRegisterOnly=*/false)) {
-            return nullptr;
+        if (!parseDeclarationSpecifiers(parser, memSpecs, /*allowStorageClass=*/false, /*allowRegisterOnly=*/false)) {
+            return false;
         }
 
         auto memType = getPrimitiveType(memSpecs.typeKind, memSpecs.isConst, memSpecs.isVolatile);
-        parsePointerDeclarators(*this, memType);
+        parsePointerDeclarators(parser, memType);
 
         // Reject direct 'void' object members (while allowing 'void *' pointers)
         if (memType && memType->isVoid()) {
-            error("Struct member cannot have 'void' type");
-            return nullptr;
+            parser.error(kindTitle + " member cannot have 'void' type");
+            return false;
         }
 
-        if (isAtEnd() || !check(TokenType::Identifier)) {
-            error("Expected member identifier in struct '" + tag + "'");
-            return nullptr;
+        if (parser.isAtEnd() || !parser.check(TokenType::Identifier)) {
+            parser.error("Expected member identifier in " + kindWord + " '" + outTag + "'");
+            return false;
         }
 
-        Token memNameTok = advance();
+        Token memNameTok = parser.advance();
         std::string memName = memNameTok.lexeme;
 
         if (!seenMemberNames.insert(memName).second) {
-            error("Duplicate member '" + memName + "' in struct '" + tag + "'");
-            return nullptr;
+            parser.error("Duplicate member '" + memName + "' in " + kindWord + " '" + outTag + "'");
+            return false;
         }
 
         bool unusedUnsized = false;
-        if (!parseArrayDimensions(*this, memType, /*allowUnsized=*/false, unusedUnsized)) {
-            return nullptr;
+        if (!parseArrayDimensions(parser, memType, /*allowUnsized=*/false, unusedUnsized)) {
+            return false;
         }
 
-        if (isAtEnd()) {
-            error("Expected ';' after struct member '" + memName + "'");
-            return nullptr;
+        if (parser.isAtEnd()) {
+            parser.error("Expected ';' after " + kindWord + " member '" + memName + "'");
+            return false;
         }
 
-        if (check(TokenType::Operator) && peek().lexeme == "=") {
-            error("Struct member '" + memName + "' cannot have an initializer");
-            return nullptr;
+        if (parser.check(TokenType::Operator) && parser.peek().lexeme == "=") {
+            parser.error(kindTitle + " member '" + memName + "' cannot have an initializer");
+            return false;
         }
 
-        if (check(TokenType::Punctuation) && peek().lexeme == ":") {
-            error("Bit-field syntax is not supported in struct member '" + memName + "'");
-            return nullptr;
+        if (parser.check(TokenType::Punctuation) && parser.peek().lexeme == ":") {
+            parser.error("Bit-field syntax is not supported in " + kindWord + " member '" + memName + "'");
+            return false;
         }
 
-        if (check(TokenType::Punctuation) && peek().lexeme == ",") {
-            error("Multiple declarators in a single struct member declaration are not supported");
-            return nullptr;
+        if (parser.check(TokenType::Punctuation) && parser.peek().lexeme == ",") {
+            parser.error("Multiple declarators in a single " + kindWord + " member declaration are not supported");
+            return false;
         }
 
-        if (!check(TokenType::Punctuation) || peek().lexeme != ";") {
-            error("Expected ';' after struct member '" + memName + "'");
-            return nullptr;
+        if (!parser.check(TokenType::Punctuation) || parser.peek().lexeme != ";") {
+            parser.error("Expected ';' after " + kindWord + " member '" + memName + "'");
+            return false;
         }
-        advance(); // consume ';'
+        parser.advance(); // consume ';'
 
-        members.push_back(StructMember{std::move(memName), std::move(memType)});
-        memberLocs.push_back(memSpecs.loc);
+        outMembers.push_back(MemberT{std::move(memName), std::move(memType)});
+        outMemberLocs.push_back(memSpecs.loc);
     }
 
-    if (isAtEnd() || !check(TokenType::Punctuation) || peek().lexeme != "}") {
-        error("Expected '}' to close struct '" + tag + "'");
+    if (parser.isAtEnd() || !parser.check(TokenType::Punctuation) || parser.peek().lexeme != "}") {
+        parser.error("Expected '}' to close " + kindWord + " '" + outTag + "'");
+        return false;
+    }
+    parser.advance(); // consume '}'
+
+    if (parser.isAtEnd()) {
+        parser.error("Expected ';' after " + kindWord + " '" + outTag + "' definition");
+        return false;
+    }
+
+    if (parser.check(TokenType::Identifier)) {
+        parser.error(kindTitle + " variable declarators after '}' are not supported (expected ';')");
+        return false;
+    }
+
+    if (!parser.check(TokenType::Punctuation) || parser.peek().lexeme != ";") {
+        parser.error("Expected ';' after " + kindWord + " '" + outTag + "' definition");
+        return false;
+    }
+    parser.advance(); // consume ';'
+
+    return true;
+}
+
+std::unique_ptr<StructDecl> Parser::parseStructDeclaration() {
+    SourceLocation structLoc;
+    std::string tag;
+    std::vector<StructMember> members;
+    std::vector<SourceLocation> memberLocs;
+    if (!parseAggregateDefinition(*this, TagKind::Struct, "struct", "Struct",
+                                  structLoc, tag, members, memberLocs)) {
         return nullptr;
     }
-    advance(); // consume '}'
-
-    if (isAtEnd()) {
-        error("Expected ';' after struct '" + tag + "' definition");
-        return nullptr;
-    }
-
-    if (check(TokenType::Identifier)) {
-        error("Struct variable declarators after '}' are not supported (expected ';')");
-        return nullptr;
-    }
-
-    if (!check(TokenType::Punctuation) || peek().lexeme != ";") {
-        error("Expected ';' after struct '" + tag + "' definition");
-        return nullptr;
-    }
-    advance(); // consume ';'
 
     auto structType = Type::getStruct(tag, std::move(members));
     if (!structType) {
@@ -865,57 +927,378 @@ std::unique_ptr<StructDecl> Parser::parseStructDeclaration() {
         return nullptr;
     }
 
-    m_structTags.emplace(tag, structType);
+    m_tags.emplace(tag, TagEntry{TagKind::Struct, structType});
     return std::make_unique<StructDecl>(std::move(structType), std::move(memberLocs), structLoc);
 }
 
+std::unique_ptr<UnionDecl> Parser::parseUnionDeclaration() {
+    SourceLocation unionLoc;
+    std::string tag;
+    std::vector<UnionMember> members;
+    std::vector<SourceLocation> memberLocs;
+    if (!parseAggregateDefinition(*this, TagKind::Union, "union", "Union",
+                                  unionLoc, tag, members, memberLocs)) {
+        return nullptr;
+    }
+
+    auto unionType = Type::getUnion(tag, std::move(members));
+    if (!unionType) {
+        error("Invalid union '" + tag + "' definition");
+        return nullptr;
+    }
+
+    m_tags.emplace(tag, TagEntry{TagKind::Union, unionType});
+    return std::make_unique<UnionDecl>(std::move(unionType), std::move(memberLocs), unionLoc);
+}
+
+std::shared_ptr<Type> Parser::lookupTagType(const std::string& tag, TagKind* outKind) const {
+    auto it = m_tags.find(tag);
+    if (it == m_tags.end()) {
+        return nullptr;
+    }
+    if (outKind) {
+        *outKind = it->second.kind;
+    }
+    return it->second.type;
+}
+
 std::shared_ptr<StructType> Parser::lookupStructTag(const std::string& tag) const {
-    auto it = m_structTags.find(tag);
-    return it != m_structTags.end() ? it->second : nullptr;
+    TagKind kind = TagKind::Struct;
+    auto type = lookupTagType(tag, &kind);
+    if (!type || kind != TagKind::Struct) {
+        return nullptr;
+    }
+    return std::dynamic_pointer_cast<StructType>(type);
 }
 
 bool Parser::hasStructTag(const std::string& tag) const {
-    return m_structTags.find(tag) != m_structTags.end();
+    return lookupStructTag(tag) != nullptr;
 }
 
-enum class TopLevelStructKind {
+std::shared_ptr<UnionType> Parser::lookupUnionTag(const std::string& tag) const {
+    TagKind kind = TagKind::Union;
+    auto type = lookupTagType(tag, &kind);
+    if (!type || kind != TagKind::Union) {
+        return nullptr;
+    }
+    return std::dynamic_pointer_cast<UnionType>(type);
+}
+
+// =============================================================================
+// Checked Enumerator Integer Constant Parsing (Day 68B)
+// =============================================================================
+//
+// Parses: [ "+" | "-" ] integer-literal
+// Validates exact token consumption and signed `int` representability without
+// intermediate signed overflow (handling std::numeric_limits<int>::min() cleanly).
+//
+static bool parseEnumIntegerConstant(Parser& parser,
+                                     const std::string& enumeratorName,
+                                     int& outValue) {
+    bool isNegative = false;
+    bool hasSign = false;
+    if (!parser.isAtEnd() && parser.check(TokenType::Operator) &&
+        (parser.peek().lexeme == "+" || parser.peek().lexeme == "-")) {
+        isNegative = (parser.peek().lexeme == "-");
+        hasSign = true;
+        parser.advance();
+    }
+
+    if (parser.isAtEnd()) {
+        parser.error("Expected integer constant after '=' in enumerator '" + enumeratorName + "'");
+        return false;
+    }
+
+    if (parser.check(TokenType::Float)) {
+        parser.error("Floating-point literal is not valid for enumerator '" + enumeratorName + "'");
+        return false;
+    }
+
+    if (!parser.check(TokenType::Integer)) {
+        if (hasSign) {
+            parser.error("Expected integer literal after sign in enumerator '" + enumeratorName + "'");
+        } else {
+            parser.error("Unsupported constant expression for enumerator '" + enumeratorName + "' (expected integer constant)");
+        }
+        return false;
+    }
+
+    Token numTok = parser.advance();
+    errno = 0;
+    char* endPtr = nullptr;
+    const unsigned long long magnitude = std::strtoull(numTok.lexeme.c_str(), &endPtr, 0);
+    if (endPtr == numTok.lexeme.c_str() || *endPtr != '\0') {
+        parser.error("Invalid integer constant '" + numTok.lexeme + "' for enumerator '" + enumeratorName + "'");
+        return false;
+    }
+
+    constexpr unsigned long long kMaxPositive =
+        static_cast<unsigned long long>(std::numeric_limits<int>::max());
+    constexpr unsigned long long kMaxNegativeMagnitude =
+        static_cast<unsigned long long>(-(std::numeric_limits<int>::min() + 1)) + 1ULL;
+
+    if (isNegative) {
+        if (errno == ERANGE || magnitude > kMaxNegativeMagnitude) {
+            parser.error("Enumerator value '-" + numTok.lexeme + "' for '" + enumeratorName + "' is out of 'int' range");
+            return false;
+        }
+        if (magnitude == kMaxNegativeMagnitude) {
+            outValue = std::numeric_limits<int>::min();
+        } else {
+            outValue = -static_cast<int>(magnitude);
+        }
+        return true;
+    }
+
+    if (errno == ERANGE || magnitude > kMaxPositive) {
+        parser.error("Enumerator value '" + numTok.lexeme + "' for '" + enumeratorName + "' is out of 'int' range");
+        return false;
+    }
+    outValue = static_cast<int>(magnitude);
+    return true;
+}
+
+std::unique_ptr<EnumDecl> Parser::parseEnumDeclaration() {
+    if (isAtEnd() || !check(TokenType::Keyword) || peek().lexeme != "enum") {
+        if (!hasError()) {
+            error("Expected 'enum' keyword");
+        }
+        return nullptr;
+    }
+
+    Token enumTok = advance(); // consume 'enum'
+    SourceLocation enumLoc = makeLocation(enumTok);
+
+    if (isAtEnd()) {
+        error("Expected enum tag name after 'enum'");
+        return nullptr;
+    }
+
+    if (check(TokenType::Punctuation) && peek().lexeme == "{") {
+        error("Anonymous enum declarations are not supported (expected enum tag name)");
+        return nullptr;
+    }
+
+    if (!check(TokenType::Identifier)) {
+        error("Expected enum tag identifier after 'enum'");
+        return nullptr;
+    }
+
+    Token tagTok = advance();
+    std::string tag = tagTok.lexeme;
+
+    if (isAtEnd()) {
+        error("Expected '{' after 'enum " + tag + "'");
+        return nullptr;
+    }
+
+    if (check(TokenType::Punctuation) && peek().lexeme == ";") {
+        error("Enum forward declarations are not supported (expected '{')");
+        return nullptr;
+    }
+
+    if (!check(TokenType::Punctuation) || peek().lexeme != "{") {
+        error("Expected '{' after 'enum " + tag + "'");
+        return nullptr;
+    }
+    advance(); // consume '{'
+
+    TagKind existingKind = TagKind::Enum;
+    if (lookupTagType(tag, &existingKind)) {
+        if (existingKind == TagKind::Enum) {
+            error("Redefinition of 'enum " + tag + "'");
+        } else {
+            error("'" + tag + "' redeclared as wrong kind of tag (previously declared as '" +
+                  std::string(tagKindKeyword(existingKind)) + " " + tag + "')");
+        }
+        return nullptr;
+    }
+
+    if (isAtEnd()) {
+        error("Expected '}' to close enum '" + tag + "'");
+        return nullptr;
+    }
+
+    if (check(TokenType::Punctuation) && peek().lexeme == "}") {
+        error("Empty enum definitions are not supported in enum '" + tag + "'");
+        return nullptr;
+    }
+
+    std::vector<Enumerator> enumerators;
+    std::vector<SourceLocation> enumeratorLocs;
+    std::unordered_set<std::string> seenNames;
+    bool havePrevValue = false;
+    int prevValue = 0;
+
+    while (!isAtEnd() && !(check(TokenType::Punctuation) && peek().lexeme == "}")) {
+        if (!check(TokenType::Identifier)) {
+            error("Expected enumerator identifier in enum '" + tag + "'");
+            return nullptr;
+        }
+
+        Token nameTok = advance();
+        std::string memName = nameTok.lexeme;
+        SourceLocation memLoc = makeLocation(nameTok);
+
+        if (!seenNames.insert(memName).second) {
+            error("Duplicate enumerator '" + memName + "' in enum '" + tag + "'");
+            return nullptr;
+        }
+
+        int resolvedValue = 0;
+        bool hadExplicitInit = false;
+        if (!isAtEnd() && check(TokenType::Operator) && peek().lexeme == "=") {
+            advance(); // consume '='
+            hadExplicitInit = true;
+            if (!parseEnumIntegerConstant(*this, memName, resolvedValue)) {
+                return nullptr;
+            }
+        } else if (!havePrevValue) {
+            resolvedValue = 0;
+        } else {
+            if (prevValue == std::numeric_limits<int>::max()) {
+                error("Enumerator value overflow for '" + memName + "' in enum '" + tag + "'");
+                return nullptr;
+            }
+            resolvedValue = prevValue + 1;
+        }
+
+        havePrevValue = true;
+        prevValue = resolvedValue;
+        enumerators.push_back(Enumerator{std::move(memName), resolvedValue});
+        enumeratorLocs.push_back(memLoc);
+
+        if (isAtEnd()) {
+            error("Expected '}' to close enum '" + tag + "'");
+            return nullptr;
+        }
+
+        if (check(TokenType::Punctuation) && peek().lexeme == ",") {
+            advance(); // consume ','
+            if (isAtEnd()) {
+                error("Expected '}' to close enum '" + tag + "'");
+                return nullptr;
+            }
+            if (check(TokenType::Punctuation) && peek().lexeme == "}") {
+                break; // optional trailing comma
+            }
+            if (check(TokenType::Punctuation) && peek().lexeme == ",") {
+                error("Expected enumerator identifier after ',' in enum '" + tag + "'");
+                return nullptr;
+            }
+            continue;
+        }
+
+        if (check(TokenType::Punctuation) && peek().lexeme == "}") {
+            break;
+        }
+
+        if (hadExplicitInit) {
+            error("Expected ',' or '}' after enumerator '" + enumerators.back().name +
+                  "' (unsupported constant expression)");
+        } else {
+            error("Expected ',' or '}' after enumerator '" + enumerators.back().name + "'");
+        }
+        return nullptr;
+    }
+
+    if (isAtEnd() || !check(TokenType::Punctuation) || peek().lexeme != "}") {
+        error("Expected '}' to close enum '" + tag + "'");
+        return nullptr;
+    }
+    advance(); // consume '}'
+
+    if (isAtEnd()) {
+        error("Expected ';' after enum '" + tag + "' definition");
+        return nullptr;
+    }
+
+    if (check(TokenType::Identifier)) {
+        error("Enum variable declarators after '}' are not supported (expected ';')");
+        return nullptr;
+    }
+
+    if (!check(TokenType::Punctuation) || peek().lexeme != ";") {
+        error("Expected ';' after enum '" + tag + "' definition");
+        return nullptr;
+    }
+    advance(); // consume ';'
+
+    auto enumType = Type::getEnum(tag, std::move(enumerators));
+    if (!enumType) {
+        error("Invalid enum '" + tag + "' definition");
+        return nullptr;
+    }
+
+    m_tags.emplace(tag, TagEntry{TagKind::Enum, enumType});
+    return std::make_unique<EnumDecl>(std::move(enumType), std::move(enumeratorLocs), enumLoc);
+}
+
+bool Parser::hasUnionTag(const std::string& tag) const {
+    return lookupUnionTag(tag) != nullptr;
+}
+
+std::shared_ptr<EnumType> Parser::lookupEnumTag(const std::string& tag) const {
+    TagKind kind = TagKind::Enum;
+    auto type = lookupTagType(tag, &kind);
+    if (!type || kind != TagKind::Enum) {
+        return nullptr;
+    }
+    return std::dynamic_pointer_cast<EnumType>(type);
+}
+
+bool Parser::hasEnumTag(const std::string& tag) const {
+    return lookupEnumTag(tag) != nullptr;
+}
+
+enum class TopLevelTagKind {
     None,
-    DefinitionOrUnsupported,
+    StructDefinitionOrUnsupported,
+    UnionDefinitionOrUnsupported,
+    EnumDefinitionOrUnsupported,
     ObjectDeclaration,
 };
 
-static TopLevelStructKind classifyTopLevelStruct(const Parser& parser) {
+static TopLevelTagKind classifyTopLevelTag(const Parser& parser) {
     std::size_t qOffset = 0;
     while (isTypeQualifier(parser.peekAt(qOffset)) || isStorageClassSpecifier(parser.peekAt(qOffset))) {
         qOffset++;
     }
 
     const Token& kw = parser.peekAt(qOffset);
-    if (kw.type != TokenType::Keyword || kw.lexeme != "struct") {
-        return TopLevelStructKind::None;
+    if (kw.type != TokenType::Keyword ||
+        (kw.lexeme != "struct" && kw.lexeme != "union" && kw.lexeme != "enum")) {
+        return TopLevelTagKind::None;
     }
 
-    // Leading qualifiers/storage class before 'struct' (e.g. 'const struct Student cs;')
-    // indicate a variable declaration rather than a pure struct definition.
+    TopLevelTagKind defKind = TopLevelTagKind::StructDefinitionOrUnsupported;
+    if (kw.lexeme == "union") {
+        defKind = TopLevelTagKind::UnionDefinitionOrUnsupported;
+    } else if (kw.lexeme == "enum") {
+        defKind = TopLevelTagKind::EnumDefinitionOrUnsupported;
+    }
+
+    // Leading qualifiers/storage class before 'struct'/'union'/'enum' (e.g. 'const enum Color cc;')
+    // indicate a variable declaration rather than a pure tag definition.
     if (qOffset > 0) {
-        return TopLevelStructKind::ObjectDeclaration;
+        return TopLevelTagKind::ObjectDeclaration;
     }
 
-    // Leading 'struct' with no qualifiers: distinguish definition/forward-decl vs object declaration.
-    const Token& afterStruct = parser.peekAt(1);
-    if (afterStruct.type != TokenType::Identifier) {
-        return TopLevelStructKind::DefinitionOrUnsupported;
+    // Leading 'struct'/'union'/'enum' with no qualifiers: distinguish definition/forward-decl vs object declaration.
+    const Token& afterKw = parser.peekAt(1);
+    if (afterKw.type != TokenType::Identifier) {
+        return defKind;
     }
 
     const Token& afterTag = parser.peekAt(2);
     if (afterTag.type == TokenType::Punctuation && (afterTag.lexeme == "{" || afterTag.lexeme == ";")) {
-        return TopLevelStructKind::DefinitionOrUnsupported;
+        return defKind;
     }
     if (afterTag.type == TokenType::Eof || (afterTag.type == TokenType::Punctuation && afterTag.lexeme == "(")) {
-        return TopLevelStructKind::DefinitionOrUnsupported;
+        return defKind;
     }
 
-    return TopLevelStructKind::ObjectDeclaration;
+    return TopLevelTagKind::ObjectDeclaration;
 }
 
 // =============================================================================
@@ -925,14 +1308,20 @@ std::unique_ptr<Program> Parser::parseProgram() {
     auto program = std::make_unique<Program>();
     while (!isAtEnd()) {
         std::unique_ptr<Statement> decl;
-        switch (classifyTopLevelStruct(*this)) {
-            case TopLevelStructKind::DefinitionOrUnsupported:
+        switch (classifyTopLevelTag(*this)) {
+            case TopLevelTagKind::StructDefinitionOrUnsupported:
                 decl = parseStructDeclaration();
                 break;
-            case TopLevelStructKind::ObjectDeclaration:
+            case TopLevelTagKind::UnionDefinitionOrUnsupported:
+                decl = parseUnionDeclaration();
+                break;
+            case TopLevelTagKind::EnumDefinitionOrUnsupported:
+                decl = parseEnumDeclaration();
+                break;
+            case TopLevelTagKind::ObjectDeclaration:
                 decl = parseVarDecl();
                 break;
-            case TopLevelStructKind::None:
+            case TopLevelTagKind::None:
                 decl = parseDeclaration();
                 break;
         }

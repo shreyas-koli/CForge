@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ast/ast_node.h"
+#include "ast/enum_decl.h"
 #include "ast/function.h"
 #include "ast/program.h"
 #include "ast/storage_class.h"
@@ -25,6 +26,7 @@
 enum class SymbolKind {
     Variable,
     Function,
+    EnumConstant,
 };
 
 const char* symbolKindToString(SymbolKind kind);
@@ -60,6 +62,12 @@ public:
     void setKind(SymbolKind kind) { m_kind = kind; }
     bool isVariable() const { return m_kind == SymbolKind::Variable; }
     bool isFunction() const { return m_kind == SymbolKind::Function; }
+    bool isEnumConstant() const { return m_kind == SymbolKind::EnumConstant; }
+
+    // Enumerator constant value accessors (Day 68B)
+    int enumValue() const noexcept { return m_enumValue; }
+    int constantValue() const noexcept { return m_enumValue; }
+    void setEnumValue(int value) noexcept { m_enumValue = value; }
 
     // Type accessors
     const Type* type() const { return m_type.get(); }
@@ -160,6 +168,11 @@ public:
                                  StorageClass sc = StorageClass::None,
                                  const ASTNode* astNode = nullptr);
 
+    static Symbol createEnumConstant(std::string name,
+                                     int value,
+                                     SourceLocation loc = {},
+                                     const ASTNode* astNode = nullptr);
+
     // Factory methods from AST nodes
     static Symbol fromVarDecl(const VarDecl& varDecl);
     static Symbol fromFunction(const Function& fn);
@@ -182,6 +195,9 @@ private:
     std::vector<std::string> m_paramNames;
     ParameterListKind m_paramListKind{ParameterListKind::Unspecified};
     bool m_isDefinition{false};
+
+    // Enumerator constant metadata (Day 68B)
+    int m_enumValue{0};
 };
 
 // =============================================================================
@@ -218,6 +234,7 @@ public:
     bool insert(const VarDecl& varDecl);
     bool insert(const Function& fnDecl);
     bool insert(const VariableDeclaration& varDecl);
+    bool insert(const EnumDecl& enumDecl);
     void insertOrAssign(const Symbol& symbol);
 
     // Lookup (searches innermost to outermost scope)

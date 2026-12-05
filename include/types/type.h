@@ -26,10 +26,10 @@ enum class TypeKind {
     Array,
     Pointer,
     Struct,
+    Union,
+    Enum,
     // Future kinds:
     // Function,
-    // Union,
-    // Enum,
 };
 
 // =============================================================================
@@ -44,6 +44,10 @@ class ArrayType;
 class PointerType;
 class StructType;
 struct StructMember;
+class UnionType;
+struct UnionMember;
+class EnumType;
+struct Enumerator;
 
 class Type {
 public:
@@ -67,11 +71,13 @@ public:
     bool isArray() const { return m_kind == TypeKind::Array; }
     bool isPointer() const { return m_kind == TypeKind::Pointer; }
     bool isStruct() const { return m_kind == TypeKind::Struct; }
+    bool isUnion() const { return m_kind == TypeKind::Union; }
+    bool isEnum() const { return m_kind == TypeKind::Enum; }
     bool isUnknown() const { return m_kind == TypeKind::Unknown; }
 
     // Category queries
     virtual bool isPrimitive() const { return false; }
-    bool isInteger() const { return isChar() || isInt(); }
+    bool isInteger() const { return isChar() || isInt() || isEnum(); }
     bool isFloatingPoint() const { return isFloat() || isDouble(); }
     bool isArithmetic() const { return isInteger() || isFloatingPoint(); }
 
@@ -108,6 +114,18 @@ public:
                                                  std::vector<StructMember> members,
                                                  bool isConst = false,
                                                  bool isVolatile = false);
+
+    // Union type factory (Day 68A)
+    static std::shared_ptr<UnionType> getUnion(std::string tag,
+                                               std::vector<UnionMember> members,
+                                               bool isConst = false,
+                                               bool isVolatile = false);
+
+    // Enum type factory (Day 68B)
+    static std::shared_ptr<EnumType> getEnum(std::string tag,
+                                             std::vector<Enumerator> enumerators,
+                                             bool isConst = false,
+                                             bool isVolatile = false);
 
     // Factory by TypeKind or keyword/token
     static std::shared_ptr<Type> getPrimitive(TypeKind kind, bool isConst = false, bool isVolatile = false);
@@ -285,6 +303,135 @@ private:
     std::uint64_t m_identityId{0};
     std::string m_tag;
     std::vector<StructMember> m_members;
+    std::string m_cachedString;
+};
+
+// =============================================================================
+// UnionMember & UnionType — Concrete Class for C Union Types (Day 68A)
+// =============================================================================
+//
+// Represents a named union type with ordered member definitions whose storage
+// overlaps conceptually from the same base offset.
+// ABI-dependent memory layout (alignment, overlapping byte size, padding) is
+// intentionally deferred beyond Day 68A: hasComputedLayout() returns false,
+// trySizeInBytes() returns false, and size() returns 0 so callers never treat
+// an uncomputed union layout as a completed object size.
+//
+struct UnionMember {
+    std::string name;
+    std::shared_ptr<Type> type;
+};
+
+class UnionType : public Type {
+public:
+    UnionType(std::string tag,
+              std::vector<UnionMember> members,
+              bool isConst = false,
+              bool isVolatile = false);
+    ~UnionType() override = default;
+
+    // Union tag and per-definition identity
+    const std::string& tag() const noexcept { return m_tag; }
+    std::uint64_t identityId() const noexcept { return m_identityId; }
+
+    // Ordered member accessors
+    std::size_t memberCount() const noexcept { return m_members.size(); }
+    const std::vector<UnionMember>& members() const noexcept { return m_members; }
+    const UnionMember* member(std::size_t index) const noexcept;
+    const UnionMember* findMember(const std::string& memberName) const noexcept;
+    bool hasMember(const std::string& memberName) const noexcept;
+
+    // Deferred ABI layout contract
+    bool hasComputedLayout() const noexcept { return false; }
+    bool trySizeInBytes(std::size_t& outSize) const noexcept;
+    std::size_t size() const override;
+
+    // String representations
+    std::string toString() const override;
+    const char* name() const override;
+
+    // Nominal identity comparison preserving qualifier variants
+    bool equals(const Type& other) const override;
+
+    // Qualifier transformation helpers (preserve union definition identity)
+    std::shared_ptr<Type> withConst(bool isConst = true) const override;
+    std::shared_ptr<Type> withVolatile(bool isVolatile = true) const override;
+
+private:
+    struct PreserveIdentityTag {};
+    UnionType(PreserveIdentityTag,
+              std::uint64_t identityId,
+              std::string tag,
+              std::vector<UnionMember> members,
+              bool isConst,
+              bool isVolatile);
+
+    std::uint64_t m_identityId{0};
+    std::string m_tag;
+    std::vector<UnionMember> m_members;
+    std::string m_cachedString;
+};
+
+// =============================================================================
+// Enumerator & EnumType — Concrete Class for C Enumerated Types (Day 68B)
+// =============================================================================
+//
+// Represents a named C enumerated type with ordered enumerator constants and
+// their resolved integer values. Within CForge's restricted subset, EnumType
+// uses Type::getInt()->size() as its compatible integer representation size
+// while preserving distinct nominal identity from PrimitiveType(int) and other
+// enum declarations.
+//
+struct Enumerator {
+    std::string name;
+    int value{0};
+};
+
+class EnumType : public Type {
+public:
+    EnumType(std::string tag,
+             std::vector<Enumerator> enumerators,
+             bool isConst = false,
+             bool isVolatile = false);
+    ~EnumType() override = default;
+
+    // Enum tag and per-definition identity
+    const std::string& tag() const noexcept { return m_tag; }
+    std::uint64_t identityId() const noexcept { return m_identityId; }
+
+    // Ordered enumerator accessors
+    std::size_t enumeratorCount() const noexcept { return m_enumerators.size(); }
+    const std::vector<Enumerator>& enumerators() const noexcept { return m_enumerators; }
+    const Enumerator* enumerator(std::size_t index) const noexcept;
+    const Enumerator* findEnumerator(const std::string& name) const noexcept;
+    bool hasEnumerator(const std::string& name) const noexcept;
+
+    // Compatible integer representation size (delegated to int representation)
+    std::size_t size() const override;
+
+    // String representations
+    std::string toString() const override;
+    const char* name() const override;
+
+    // Nominal identity comparison preserving qualifier variants
+    bool equals(const Type& other) const override;
+
+    // Qualifier transformation helpers (preserve enum definition identity)
+    std::shared_ptr<Type> withConst(bool isConst = true) const override;
+    std::shared_ptr<Type> withVolatile(bool isVolatile = true) const override;
+
+private:
+    struct PreserveIdentityTag {};
+    EnumType(PreserveIdentityTag,
+             std::uint64_t identityId,
+             std::string tag,
+             std::vector<Enumerator> enumerators,
+             bool isConst,
+             bool isVolatile);
+
+    std::uint64_t m_identityId{0};
+    std::string m_tag;
+    std::vector<Enumerator> m_enumerators;
     std::string m_cachedString;
 };
 

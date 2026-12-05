@@ -34,6 +34,8 @@ add_executable(cforge
     src/ast/program.cpp
     src/ast/function.cpp
     src/ast/struct_decl.cpp
+    src/ast/union_decl.cpp
+    src/ast/enum_decl.cpp
     src/ast/variable_declaration.cpp
     src/ast/var_decl.cpp
     src/ast/literal_expression.cpp
@@ -133,6 +135,12 @@ add_executable(cforge_tests
     tests/semantic/test_member_access.cpp
     tests/parser/test_arrow_access.cpp
     tests/semantic/test_arrow_access.cpp
+    tests/types/test_union_type.cpp
+    tests/parser/test_union_declaration.cpp
+    tests/semantic/test_union.cpp
+    tests/types/test_enum_type.cpp
+    tests/parser/test_enum_declaration.cpp
+    tests/semantic/test_enum.cpp
     tests/semantic/test_symbol_table.cpp
     tests/semantic/test_scope_management.cpp
     tests/semantic/test_redeclaration.cpp
@@ -162,6 +170,8 @@ add_executable(cforge_tests
     src/ast/program.cpp
     src/ast/function.cpp
     src/ast/struct_decl.cpp
+    src/ast/union_decl.cpp
+    src/ast/enum_decl.cpp
     src/ast/variable_declaration.cpp
     src/ast/var_decl.cpp
     src/ast/literal_expression.cpp

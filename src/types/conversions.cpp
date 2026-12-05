@@ -33,13 +33,22 @@ ConversionKind getConversionKind(const Type& source, const Type& destination) {
     // Identity: source and destination types have identical underlying kinds
     // (const qualification does not alter underlying numeric category)
     if (srcKind == dstKind) {
-        if (srcKind == TypeKind::Array || srcKind == TypeKind::Struct) {
+        if (srcKind == TypeKind::Array || srcKind == TypeKind::Struct || srcKind == TypeKind::Union) {
             return ConversionKind::Invalid;
         }
         if (srcKind == TypeKind::Pointer) {
             return source.equals(destination)
                 ? ConversionKind::Identity
                 : ConversionKind::Invalid;
+        }
+        if (srcKind == TypeKind::Enum) {
+            auto srcNorm = source.withConst(false);
+            if (srcNorm) srcNorm = srcNorm->withVolatile(false);
+            auto dstNorm = destination.withConst(false);
+            if (dstNorm) dstNorm = dstNorm->withVolatile(false);
+            return (srcNorm && dstNorm && srcNorm->equals(*dstNorm))
+                ? ConversionKind::Identity
+                : ConversionKind::Implicit;
         }
         return ConversionKind::Identity;
     }
@@ -49,8 +58,9 @@ ConversionKind getConversionKind(const Type& source, const Type& destination) {
         return ConversionKind::Invalid;
     }
 
-    // All remaining pairs among char, int, float, and double are valid implicit conversions
-    if (isPrimitiveTypeKind(srcKind) && isPrimitiveTypeKind(dstKind)) {
+    // All remaining pairs among char, int, float, double, and enum types are valid implicit conversions
+    if ((isPrimitiveTypeKind(srcKind) || srcKind == TypeKind::Enum) &&
+        (isPrimitiveTypeKind(dstKind) || dstKind == TypeKind::Enum)) {
         return ConversionKind::Implicit;
     }
 
@@ -126,7 +136,7 @@ bool isLossyConversion(const Type& source, const Type& destination) {
 
     // Floating-point to integer (truncation of fraction)
     if ((srcKind == TypeKind::Float || srcKind == TypeKind::Double) &&
-        (dstKind == TypeKind::Char || dstKind == TypeKind::Int)) {
+        (dstKind == TypeKind::Char || dstKind == TypeKind::Int || dstKind == TypeKind::Enum)) {
         return true;
     }
 
@@ -135,13 +145,13 @@ bool isLossyConversion(const Type& source, const Type& destination) {
         return true;
     }
 
-    // Int to char (narrowing integer width from 32-bit to 8-bit)
-    if (srcKind == TypeKind::Int && dstKind == TypeKind::Char) {
+    // Int/Enum to char (narrowing integer width from 32-bit to 8-bit)
+    if ((srcKind == TypeKind::Int || srcKind == TypeKind::Enum) && dstKind == TypeKind::Char) {
         return true;
     }
 
-    // Int (32-bit, 31-bit magnitude) to float (24-bit mantissa)
-    if (srcKind == TypeKind::Int && dstKind == TypeKind::Float) {
+    // Int/Enum (32-bit, 31-bit magnitude) to float (24-bit mantissa)
+    if ((srcKind == TypeKind::Int || srcKind == TypeKind::Enum) && dstKind == TypeKind::Float) {
         return true;
     }
 
@@ -158,7 +168,8 @@ bool isLossyConversion(const std::shared_ptr<Type>& source,
 }
 
 bool isIntegerPromotion(const Type& source, const Type& destination) {
-    return source.kind() == TypeKind::Char && destination.kind() == TypeKind::Int;
+    return (source.kind() == TypeKind::Char || source.kind() == TypeKind::Enum) &&
+           destination.kind() == TypeKind::Int;
 }
 
 bool isIntegerPromotion(const Type* source, const Type* destination) {

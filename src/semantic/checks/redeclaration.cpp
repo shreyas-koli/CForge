@@ -120,6 +120,9 @@ bool RedeclarationChecker::checkStatement(const Statement& stmt) {
     if (const auto* fn = dynamic_cast<const Function*>(&stmt)) {
         return checkFunction(*fn);
     }
+    if (const auto* ed = dynamic_cast<const EnumDecl*>(&stmt)) {
+        return checkEnumDecl(*ed);
+    }
     if (const auto* ifStmt = dynamic_cast<const IfStmt*>(&stmt)) {
         bool ok = true;
         if (ifStmt->thenBranch()) {
@@ -170,7 +173,7 @@ bool RedeclarationChecker::checkFunction(const Function& fn) {
     bool ok = true;
 
     if (existing != nullptr) {
-        if (existing->isVariable()) {
+        if (existing->isVariable() || existing->isEnumConstant()) {
             reportDuplicate(name, fn.location(), existing);
             ok = false;
         } else if (existing->isFunction()) {
@@ -260,6 +263,23 @@ bool RedeclarationChecker::checkVariableDeclaration(const VariableDeclaration& v
     }
     m_table.insert(varDecl);
     return true;
+}
+
+bool RedeclarationChecker::checkEnumDecl(const EnumDecl& enumDecl) {
+    const auto& entries = enumDecl.enumerators();
+    bool ok = true;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const std::string& name = entries[i].name;
+        const Symbol* existing = m_table.lookupCurrentScope(name);
+        if (existing != nullptr) {
+            reportDuplicate(name, enumDecl.enumeratorLocation(i), existing);
+            ok = false;
+        }
+    }
+    if (!ok) {
+        return false; // Preserve existing valid symbols; avoid partial registration
+    }
+    return m_table.insert(enumDecl);
 }
 
 // =============================================================================

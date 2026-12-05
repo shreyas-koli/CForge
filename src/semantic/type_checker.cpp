@@ -104,6 +104,10 @@ static bool isValidPointeeType(const Type* type) {
             const auto* st = dynamic_cast<const StructType*>(type);
             return st && !st->tag().empty() && !st->members().empty();
         }
+        if (type->isUnion()) {
+            const auto* ut = dynamic_cast<const UnionType*>(type);
+            return ut && !ut->tag().empty() && !ut->members().empty();
+        }
         return true;
     }
     return false;
@@ -115,6 +119,18 @@ static std::shared_ptr<Type> stripTopLevelQualifiers(const Type& type) {
         return nullptr;
     }
     return withoutConst->withVolatile(false);
+}
+
+static bool areNormalizedPointeesCompatible(const Type& srcNorm, const Type& dstNorm) {
+    if (srcNorm.equals(dstNorm)) {
+        return true;
+    }
+    // C17 §6.7.2.2p4: within CForge's int-compatible enum model, an enumerated type
+    // is compatible with 'int' (though distinct enum tags remain mutually incompatible).
+    if ((srcNorm.isEnum() && dstNorm.isInt()) || (srcNorm.isInt() && dstNorm.isEnum())) {
+        return true;
+    }
+    return false;
 }
 
 static bool isPointerAssignable(const PointerType& source, const PointerType& destination) {
@@ -144,15 +160,21 @@ static bool isPointerAssignable(const PointerType& source, const PointerType& de
         srcPointee->isVolatile() != dstPointee->isVolatile()) {
         auto normalizedSrc = stripTopLevelQualifiers(*srcPointee);
         auto normalizedDst = stripTopLevelQualifiers(*dstPointee);
-        return normalizedSrc && normalizedDst && normalizedSrc->equals(*normalizedDst);
+        return normalizedSrc && normalizedDst && areNormalizedPointeesCompatible(*normalizedSrc, *normalizedDst);
     }
 
-    return srcPointee->equals(*dstPointee);
+    return areNormalizedPointeesCompatible(*srcPointee, *dstPointee);
 }
 
-static bool isLvalueExpr(const Expression* expr) {
-    if (dynamic_cast<const IdentifierExpression*>(expr) != nullptr ||
-        dynamic_cast<const IndexExpr*>(expr) != nullptr) {
+bool TypeChecker::isLvalueExpr(const Expression* expr) const {
+    if (const auto* id = dynamic_cast<const IdentifierExpression*>(expr)) {
+        const Symbol* sym = m_table.lookup(id->name());
+        if (sym && sym->isEnumConstant()) {
+            return false;
+        }
+        return true;
+    }
+    if (dynamic_cast<const IndexExpr*>(expr) != nullptr) {
         return true;
     }
     if (const auto* un = dynamic_cast<const UnaryExpr*>(expr)) {
@@ -181,6 +203,9 @@ static std::shared_ptr<Type> unqualifiedResultType(const std::shared_ptr<Type>& 
     }
     if (type->isPrimitive()) {
         return Type::getPrimitive(type->kind());
+    }
+    if (type->isEnum()) {
+        return stripTopLevelQualifiers(*type);
     }
     if (type->isPointer() && (type->isConst() || type->isVolatile())) {
         const auto* ptr = dynamic_cast<const PointerType*>(type.get());
@@ -486,7 +511,7 @@ std::shared_ptr<Type> TypeChecker::inferUnary(const UnaryExpr& unary) {
         return Type::getInt();
     }
 
-    // 4. Prefix increment and decrement (++, --)
+    // 4. Prefix/postfix increment and decrement (++, --)
     if (op == "++" || op == "--") {
         if (!operandType->isArithmetic()) {
             reportError("invalid argument type '" + operandType->toString() +
@@ -498,11 +523,14 @@ std::shared_ptr<Type> TypeChecker::inferUnary(const UnaryExpr& unary) {
                         unary.location());
             return nullptr;
         }
-        if (!dynamic_cast<const IdentifierExpression*>(unary.operand())) {
+        if (!isLvalueExpr(unary.operand()) ||
+            !dynamic_cast<const IdentifierExpression*>(unary.operand())) {
             reportError("expression is not assignable", unary.location());
             return nullptr;
         }
-        return Type::getPrimitive(operandType->kind());
+        return operandType->isPrimitive()
+            ? Type::getPrimitive(operandType->kind())
+            : unqualifiedResultType(operandType);
     }
 
     // 5. Address-of operator (&) — Day 58 & Day 63
@@ -611,45 +639,66 @@ std::shared_ptr<Type> TypeChecker::inferMemberAccess(const MemberAccessExpr& exp
         ? expr.memberLocation()
         : expr.location();
 
-    if (!baseType->isStruct()) {
-        reportError("member reference base type '" + baseType->toString() + "' is not a structure",
+    if (!baseType->isStruct() && !baseType->isUnion()) {
+        reportError("member reference base type '" + baseType->toString() + "' is not a structure or union",
                     diagLoc);
         return nullptr;
     }
 
-    const auto* structType = dynamic_cast<const StructType*>(baseType.get());
-    if (!structType) {
-        reportError("malformed struct type representation", expr.location());
-        return nullptr;
+    std::string aggLabel;
+    std::shared_ptr<Type> memberType;
+    bool foundMember = false;
+
+    if (baseType->isStruct()) {
+        const auto* structType = dynamic_cast<const StructType*>(baseType.get());
+        if (!structType) {
+            reportError("malformed struct type representation", expr.location());
+            return nullptr;
+        }
+        aggLabel = structType->tag().empty()
+            ? structType->toString()
+            : ("struct " + structType->tag());
+        if (const StructMember* m = structType->findMember(expr.memberName())) {
+            foundMember = true;
+            memberType = m->type;
+        }
+    } else {
+        const auto* unionType = dynamic_cast<const UnionType*>(baseType.get());
+        if (!unionType) {
+            reportError("malformed union type representation", expr.location());
+            return nullptr;
+        }
+        aggLabel = unionType->tag().empty()
+            ? unionType->toString()
+            : ("union " + unionType->tag());
+        if (const UnionMember* m = unionType->findMember(expr.memberName())) {
+            foundMember = true;
+            memberType = m->type;
+        }
     }
 
-    const std::string structLabel = structType->tag().empty()
-        ? structType->toString()
-        : ("struct " + structType->tag());
-
-    const StructMember* member = structType->findMember(expr.memberName());
-    if (!member) {
-        reportError("'" + structLabel + "' has no member named '" + expr.memberName() + "'",
+    if (!foundMember) {
+        reportError("'" + aggLabel + "' has no member named '" + expr.memberName() + "'",
                     diagLoc, expr.memberName());
         return nullptr;
     }
 
-    if (!member->type || member->type->isUnknown()) {
-        reportError("member '" + expr.memberName() + "' in '" + structLabel + "' has invalid type",
+    if (!memberType || memberType->isUnknown()) {
+        reportError("member '" + expr.memberName() + "' in '" + aggLabel + "' has invalid type",
                     diagLoc, expr.memberName());
         return nullptr;
     }
 
-    if (member->type->isArray()) {
-        const auto* arrType = dynamic_cast<const ArrayType*>(member->type.get());
+    if (memberType->isArray()) {
+        const auto* arrType = dynamic_cast<const ArrayType*>(memberType.get());
         if (!arrType || !arrType->hasValidSize()) {
-            reportError("member '" + expr.memberName() + "' in '" + structLabel + "' has invalid array type",
+            reportError("member '" + expr.memberName() + "' in '" + aggLabel + "' has invalid array type",
                         diagLoc, expr.memberName());
             return nullptr;
         }
     }
 
-    std::shared_ptr<Type> result = member->type;
+    std::shared_ptr<Type> result = std::move(memberType);
     if (baseType->isConst() && !result->isConst()) {
         auto qualified = result->withConst(true);
         if (!qualified) {
@@ -939,6 +988,10 @@ bool TypeChecker::checkStatement(const Statement& stmt) {
         if (ret->hasExpression() && ret->expression()) {
             return check(*ret->expression());
         }
+        return true;
+    }
+    if (const auto* ed = dynamic_cast<const EnumDecl*>(&stmt)) {
+        (void)m_table.insert(*ed);
         return true;
     }
     return true;

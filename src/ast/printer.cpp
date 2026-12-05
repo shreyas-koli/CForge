@@ -19,6 +19,8 @@
 #include "ast/return_stmt.h"
 #include "ast/struct_decl.h"
 #include "ast/unary_expr.h"
+#include "ast/union_decl.h"
+#include "ast/enum_decl.h"
 #include "ast/variable_declaration.h"
 #include "ast/var_decl.h"
 #include "ast/while_stmt.h"
@@ -55,6 +57,10 @@ void ASTPrinter::printNode(std::ostream& out, const ASTNode* node, int level) co
         printFunction(out, fn, level);
     } else if (auto* sd = dynamic_cast<const StructDecl*>(node)) {
         printStructDecl(out, sd, level);
+    } else if (auto* ud = dynamic_cast<const UnionDecl*>(node)) {
+        printUnionDecl(out, ud, level);
+    } else if (auto* ed = dynamic_cast<const EnumDecl*>(node)) {
+        printEnumDecl(out, ed, level);
     } else if (auto* var = dynamic_cast<const VariableDeclaration*>(node)) {
         printVariableDeclaration(out, var, level);
     } else if (auto* vd = dynamic_cast<const VarDecl*>(node)) {
@@ -144,6 +150,23 @@ void ASTPrinter::printStructDecl(std::ostream& out, const StructDecl* sd, int le
         out << makeIndent(level + 1)
             << (member.type ? member.type->toString() : "<unknown>")
             << " " << member.name << "\n";
+    }
+}
+
+void ASTPrinter::printUnionDecl(std::ostream& out, const UnionDecl* ud, int level) const {
+    out << makeIndent(level) << "UnionDecl: union " << ud->tag() << "\n";
+    for (const auto& member : ud->members()) {
+        out << makeIndent(level + 1)
+            << (member.type ? member.type->toString() : "<unknown>")
+            << " " << member.name << "\n";
+    }
+}
+
+void ASTPrinter::printEnumDecl(std::ostream& out, const EnumDecl* ed, int level) const {
+    out << makeIndent(level) << "EnumDecl: enum " << ed->tag() << "\n";
+    for (const auto& e : ed->enumerators()) {
+        out << makeIndent(level + 1)
+            << e.name << " = " << e.value << "\n";
     }
 }
 

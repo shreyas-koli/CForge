@@ -216,6 +216,10 @@ bool UndeclaredChecker::checkStatement(const Statement& stmt) {
         }
         return true;
     }
+    if (const auto* ed = dynamic_cast<const EnumDecl*>(&stmt)) {
+        (void)m_table.insert(*ed);
+        return true;
+    }
     // BreakStmt, ContinueStmt contain no identifiers
     return true;
 }

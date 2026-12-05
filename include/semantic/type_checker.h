@@ -148,6 +148,7 @@ public:
 private:
     bool checkProgram(const Program& program);
     bool checkStatement(const Statement& stmt);
+    bool isLvalueExpr(const Expression* expr) const;
     bool checkCompoundStmt(const CompoundStmt& compound);
     bool checkFunction(const Function& fn);
     bool checkVarDecl(const VarDecl& varDecl);

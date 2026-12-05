@@ -10,6 +10,13 @@
 #include <unordered_map>
 #include <vector>
 
+// Tag namespaces in C (Day 65, Day 68A)
+enum class TagKind {
+    Struct,
+    Union,
+    Enum,
+};
+
 // =============================================================================
 // Parser — CForge Recursive-Descent Parser
 // =============================================================================
@@ -53,11 +60,17 @@ public:
     std::unique_ptr<VarDecl> parseVarDecl();
     std::unique_ptr<VarDecl> parseVariableDeclaration();
 
-    // Struct definition parsing (Day 64)
+    // Struct, Union & Enum definition parsing (Day 64, Day 68A, Day 68B)
     // Grammar:
     //   struct-declaration:
     //       'struct' identifier '{' struct-member-declaration+ '}' ';'
+    //   union-declaration:
+    //       'union' identifier '{' union-member-declaration+ '}' ';'
+    //   enum-declaration:
+    //       'enum' identifier '{' enumerator (',' enumerator)* ','? '}' ';'
     std::unique_ptr<StructDecl> parseStructDeclaration();
+    std::unique_ptr<UnionDecl> parseUnionDeclaration();
+    std::unique_ptr<EnumDecl> parseEnumDeclaration();
 
     // Statement parsing (Day 28)
     // Entry point for statement parsing. Currently parses compound statements.
@@ -163,9 +176,14 @@ public:
     // or nullptr cleanly without consuming tokens if current token is not a primary expression.
     std::unique_ptr<Expression> parsePrimary();
 
-    // Struct tag resolution within the parser's translation-unit environment (Day 65)
+    // Shared C tag resolution within the parser's translation-unit environment (Day 65, Day 68A, Day 68B)
+    std::shared_ptr<Type> lookupTagType(const std::string& tag, TagKind* outKind = nullptr) const;
     std::shared_ptr<StructType> lookupStructTag(const std::string& tag) const;
     bool hasStructTag(const std::string& tag) const;
+    std::shared_ptr<UnionType> lookupUnionTag(const std::string& tag) const;
+    bool hasUnionTag(const std::string& tag) const;
+    std::shared_ptr<EnumType> lookupEnumTag(const std::string& tag) const;
+    bool hasEnumTag(const std::string& tag) const;
 
     // Parser State & Lookahead Helpers
     bool isAtEnd() const;
@@ -183,10 +201,15 @@ public:
     void error(const std::string& message);
 
 private:
+    struct TagEntry {
+        TagKind kind;
+        std::shared_ptr<Type> type;
+    };
+
     std::vector<Token> m_tokens;
     std::size_t m_current{0};
     bool m_hasError{false};
     std::string m_errorMessage;
     std::string m_filename{};
-    std::unordered_map<std::string, std::shared_ptr<StructType>> m_structTags;
+    std::unordered_map<std::string, TagEntry> m_tags;
 };

@@ -2,6 +2,7 @@
 
 #include "ast/ast_node.h"
 #include "ast/compound_stmt.h"
+#include "ast/enum_decl.h"
 #include "ast/function.h"
 #include "ast/program.h"
 #include "ast/statement.h"
@@ -96,6 +97,7 @@ private:
     bool checkFunction(const Function& fn);
     bool checkVarDecl(const VarDecl& varDecl);
     bool checkVariableDeclaration(const VariableDeclaration& varDecl);
+    bool checkEnumDecl(const EnumDecl& enumDecl);
 
     void reportDuplicate(const std::string& name,
                          SourceLocation loc,

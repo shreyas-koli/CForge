@@ -360,6 +360,10 @@ bool ReturnChecker::checkStatement(const Statement& stmt) {
     if (const auto* forStmt = dynamic_cast<const ForStmt*>(&stmt)) {
         return checkForStmt(*forStmt);
     }
+    if (const auto* ed = dynamic_cast<const EnumDecl*>(&stmt)) {
+        (void)m_table.insert(*ed);
+        return true;
+    }
     return true;
 }
 

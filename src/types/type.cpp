@@ -222,6 +222,8 @@ const char* typeKindName(TypeKind kind) {
         case TypeKind::Array:   return "array";
         case TypeKind::Pointer: return "pointer";
         case TypeKind::Struct:  return "struct";
+        case TypeKind::Union:   return "union";
+        case TypeKind::Enum:    return "enum";
         default:                return "<unknown>";
     }
 }
@@ -502,17 +504,18 @@ std::shared_ptr<PointerType> Type::getPointer(std::shared_ptr<Type> pointeeType,
 }
 
 // =============================================================================
-// StructType Implementation (Day 64)
+// Shared Aggregate Helpers & StructType / UnionType Implementations
 // =============================================================================
 
-static std::uint64_t nextStructIdentityId() noexcept {
+static std::uint64_t nextAggregateIdentityId() noexcept {
     static std::atomic<std::uint64_t> counter{1};
     return counter.fetch_add(1, std::memory_order_relaxed);
 }
 
-static std::string buildStructString(const std::string& tag,
-                                     bool isConst,
-                                     bool isVolatile) {
+static std::string buildAggregateString(const char* keyword,
+                                        const std::string& tag,
+                                        bool isConst,
+                                        bool isVolatile) {
     std::string result;
     if (isConst && isVolatile) {
         result = "const volatile ";
@@ -521,13 +524,14 @@ static std::string buildStructString(const std::string& tag,
     } else if (isVolatile) {
         result = "volatile ";
     }
-    result += "struct ";
+    result += keyword;
+    result += ' ';
     result += tag.empty() ? "<anonymous>" : tag;
     return result;
 }
 
-static bool isValidStructMemberType(const Type* type) {
-    if (!type || type->isUnknown() || type->isVoid() || type->isStruct()) {
+static bool isValidAggregateMemberType(const Type* type) {
+    if (!type || type->isUnknown() || type->isVoid() || type->isStruct() || type->isUnion()) {
         return false;
     }
 
@@ -564,15 +568,68 @@ static bool isValidStructMemberType(const Type* type) {
     return false;
 }
 
+template <typename MemberT>
+static bool areValidUniqueAggregateMembers(const std::string& tag,
+                                           const std::vector<MemberT>& members) {
+    if (tag.empty() || members.empty()) {
+        return false;
+    }
+    std::unordered_set<std::string> seenNames;
+    seenNames.reserve(members.size());
+    for (const auto& member : members) {
+        if (member.name.empty() || !isValidAggregateMemberType(member.type.get())) {
+            return false;
+        }
+        if (!seenNames.insert(member.name).second) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <typename MemberT>
+static bool aggregateMembersEqual(const std::vector<MemberT>& lhs,
+                                  const std::vector<MemberT>& rhs) {
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        if (lhs[i].name != rhs[i].name) {
+            return false;
+        }
+        if (!lhs[i].type && !rhs[i].type) {
+            continue;
+        }
+        if (!lhs[i].type || !rhs[i].type) {
+            return false;
+        }
+        if (!lhs[i].type->equals(*rhs[i].type)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <typename MemberT>
+static const MemberT* findAggregateMember(const std::vector<MemberT>& members,
+                                          const std::string& memberName) noexcept {
+    for (const auto& m : members) {
+        if (m.name == memberName) {
+            return &m;
+        }
+    }
+    return nullptr;
+}
+
 StructType::StructType(std::string tag,
                        std::vector<StructMember> members,
                        bool isConst,
                        bool isVolatile)
     : Type(TypeKind::Struct, isConst, isVolatile)
-    , m_identityId(nextStructIdentityId())
+    , m_identityId(nextAggregateIdentityId())
     , m_tag(std::move(tag))
     , m_members(std::move(members))
-    , m_cachedString(buildStructString(m_tag, isConst, isVolatile)) {
+    , m_cachedString(buildAggregateString("struct", m_tag, isConst, isVolatile)) {
 }
 
 StructType::StructType(PreserveIdentityTag,
@@ -585,7 +642,7 @@ StructType::StructType(PreserveIdentityTag,
     , m_identityId(identityId)
     , m_tag(std::move(tag))
     , m_members(std::move(members))
-    , m_cachedString(buildStructString(m_tag, isConst, isVolatile)) {
+    , m_cachedString(buildAggregateString("struct", m_tag, isConst, isVolatile)) {
 }
 
 const StructMember* StructType::member(std::size_t index) const noexcept {
@@ -593,12 +650,7 @@ const StructMember* StructType::member(std::size_t index) const noexcept {
 }
 
 const StructMember* StructType::findMember(const std::string& memberName) const noexcept {
-    for (const auto& m : m_members) {
-        if (m.name == memberName) {
-            return &m;
-        }
-    }
-    return nullptr;
+    return findAggregateMember(m_members, memberName);
 }
 
 bool StructType::hasMember(const std::string& memberName) const noexcept {
@@ -633,28 +685,11 @@ bool StructType::equals(const Type& other) const {
     if (!otherStruct) {
         return false;
     }
-    if (m_identityId != otherStruct->m_identityId ||
-        m_tag != otherStruct->m_tag ||
-        isConst() != otherStruct->isConst() ||
-        isVolatile() != otherStruct->isVolatile() ||
-        m_members.size() != otherStruct->m_members.size()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < m_members.size(); ++i) {
-        if (m_members[i].name != otherStruct->m_members[i].name) {
-            return false;
-        }
-        if (!m_members[i].type && !otherStruct->m_members[i].type) {
-            continue;
-        }
-        if (!m_members[i].type || !otherStruct->m_members[i].type) {
-            return false;
-        }
-        if (!m_members[i].type->equals(*otherStruct->m_members[i].type)) {
-            return false;
-        }
-    }
-    return true;
+    return m_identityId == otherStruct->m_identityId &&
+           m_tag == otherStruct->m_tag &&
+           isConst() == otherStruct->isConst() &&
+           isVolatile() == otherStruct->isVolatile() &&
+           aggregateMembersEqual(m_members, otherStruct->m_members);
 }
 
 std::shared_ptr<Type> StructType::withConst(bool isConst) const {
@@ -671,20 +706,213 @@ std::shared_ptr<StructType> Type::getStruct(std::string tag,
                                             std::vector<StructMember> members,
                                             bool isConst,
                                             bool isVolatile) {
-    if (tag.empty() || members.empty()) {
+    if (!areValidUniqueAggregateMembers(tag, members)) {
         return nullptr;
     }
+    return std::make_shared<StructType>(std::move(tag), std::move(members), isConst, isVolatile);
+}
 
+// =============================================================================
+// UnionType Implementation (Day 68A)
+// =============================================================================
+
+UnionType::UnionType(std::string tag,
+                     std::vector<UnionMember> members,
+                     bool isConst,
+                     bool isVolatile)
+    : Type(TypeKind::Union, isConst, isVolatile)
+    , m_identityId(nextAggregateIdentityId())
+    , m_tag(std::move(tag))
+    , m_members(std::move(members))
+    , m_cachedString(buildAggregateString("union", m_tag, isConst, isVolatile)) {
+}
+
+UnionType::UnionType(PreserveIdentityTag,
+                     std::uint64_t identityId,
+                     std::string tag,
+                     std::vector<UnionMember> members,
+                     bool isConst,
+                     bool isVolatile)
+    : Type(TypeKind::Union, isConst, isVolatile)
+    , m_identityId(identityId)
+    , m_tag(std::move(tag))
+    , m_members(std::move(members))
+    , m_cachedString(buildAggregateString("union", m_tag, isConst, isVolatile)) {
+}
+
+const UnionMember* UnionType::member(std::size_t index) const noexcept {
+    return index < m_members.size() ? &m_members[index] : nullptr;
+}
+
+const UnionMember* UnionType::findMember(const std::string& memberName) const noexcept {
+    return findAggregateMember(m_members, memberName);
+}
+
+bool UnionType::hasMember(const std::string& memberName) const noexcept {
+    return findMember(memberName) != nullptr;
+}
+
+bool UnionType::trySizeInBytes(std::size_t& outSize) const noexcept {
+    outSize = 0;
+    return false;
+}
+
+std::size_t UnionType::size() const {
+    return 0;
+}
+
+std::string UnionType::toString() const {
+    return m_cachedString;
+}
+
+const char* UnionType::name() const {
+    return m_cachedString.c_str();
+}
+
+bool UnionType::equals(const Type& other) const {
+    if (this == &other) {
+        return true;
+    }
+    if (other.kind() != TypeKind::Union) {
+        return false;
+    }
+    const auto* otherUnion = dynamic_cast<const UnionType*>(&other);
+    if (!otherUnion) {
+        return false;
+    }
+    return m_identityId == otherUnion->m_identityId &&
+           m_tag == otherUnion->m_tag &&
+           isConst() == otherUnion->isConst() &&
+           isVolatile() == otherUnion->isVolatile() &&
+           aggregateMembersEqual(m_members, otherUnion->m_members);
+}
+
+std::shared_ptr<Type> UnionType::withConst(bool isConst) const {
+    return std::shared_ptr<UnionType>(
+        new UnionType(PreserveIdentityTag{}, m_identityId, m_tag, m_members, isConst, isVolatile()));
+}
+
+std::shared_ptr<Type> UnionType::withVolatile(bool isVolatile) const {
+    return std::shared_ptr<UnionType>(
+        new UnionType(PreserveIdentityTag{}, m_identityId, m_tag, m_members, isConst(), isVolatile));
+}
+
+std::shared_ptr<UnionType> Type::getUnion(std::string tag,
+                                          std::vector<UnionMember> members,
+                                          bool isConst,
+                                          bool isVolatile) {
+    if (!areValidUniqueAggregateMembers(tag, members)) {
+        return nullptr;
+    }
+    return std::make_shared<UnionType>(std::move(tag), std::move(members), isConst, isVolatile);
+}
+
+// =============================================================================
+// EnumType Implementation (Day 68B)
+// =============================================================================
+
+EnumType::EnumType(std::string tag,
+                   std::vector<Enumerator> enumerators,
+                   bool isConst,
+                   bool isVolatile)
+    : Type(TypeKind::Enum, isConst, isVolatile)
+    , m_identityId(nextAggregateIdentityId())
+    , m_tag(std::move(tag))
+    , m_enumerators(std::move(enumerators))
+    , m_cachedString(buildAggregateString("enum", m_tag, isConst, isVolatile)) {
+}
+
+EnumType::EnumType(PreserveIdentityTag,
+                   std::uint64_t identityId,
+                   std::string tag,
+                   std::vector<Enumerator> enumerators,
+                   bool isConst,
+                   bool isVolatile)
+    : Type(TypeKind::Enum, isConst, isVolatile)
+    , m_identityId(identityId)
+    , m_tag(std::move(tag))
+    , m_enumerators(std::move(enumerators))
+    , m_cachedString(buildAggregateString("enum", m_tag, isConst, isVolatile)) {
+}
+
+const Enumerator* EnumType::enumerator(std::size_t index) const noexcept {
+    return index < m_enumerators.size() ? &m_enumerators[index] : nullptr;
+}
+
+const Enumerator* EnumType::findEnumerator(const std::string& enumeratorName) const noexcept {
+    return findAggregateMember(m_enumerators, enumeratorName);
+}
+
+bool EnumType::hasEnumerator(const std::string& enumeratorName) const noexcept {
+    return findEnumerator(enumeratorName) != nullptr;
+}
+
+std::size_t EnumType::size() const {
+    const auto intType = Type::getInt();
+    return intType ? intType->size() : 0;
+}
+
+std::string EnumType::toString() const {
+    return m_cachedString;
+}
+
+const char* EnumType::name() const {
+    return m_cachedString.c_str();
+}
+
+bool EnumType::equals(const Type& other) const {
+    if (this == &other) {
+        return true;
+    }
+    if (other.kind() != TypeKind::Enum) {
+        return false;
+    }
+    const auto* otherEnum = dynamic_cast<const EnumType*>(&other);
+    if (!otherEnum) {
+        return false;
+    }
+    if (m_identityId != otherEnum->m_identityId ||
+        m_tag != otherEnum->m_tag ||
+        isConst() != otherEnum->isConst() ||
+        isVolatile() != otherEnum->isVolatile() ||
+        m_enumerators.size() != otherEnum->m_enumerators.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < m_enumerators.size(); ++i) {
+        if (m_enumerators[i].name != otherEnum->m_enumerators[i].name ||
+            m_enumerators[i].value != otherEnum->m_enumerators[i].value) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::shared_ptr<Type> EnumType::withConst(bool isConst) const {
+    return std::shared_ptr<EnumType>(
+        new EnumType(PreserveIdentityTag{}, m_identityId, m_tag, m_enumerators, isConst, isVolatile()));
+}
+
+std::shared_ptr<Type> EnumType::withVolatile(bool isVolatile) const {
+    return std::shared_ptr<EnumType>(
+        new EnumType(PreserveIdentityTag{}, m_identityId, m_tag, m_enumerators, isConst(), isVolatile));
+}
+
+std::shared_ptr<EnumType> Type::getEnum(std::string tag,
+                                        std::vector<Enumerator> enumerators,
+                                        bool isConst,
+                                        bool isVolatile) {
+    if (tag.empty() || enumerators.empty()) {
+        return nullptr;
+    }
     std::unordered_set<std::string> seenNames;
-    seenNames.reserve(members.size());
-    for (const auto& member : members) {
-        if (member.name.empty() || !isValidStructMemberType(member.type.get())) {
+    seenNames.reserve(enumerators.size());
+    for (const auto& entry : enumerators) {
+        if (entry.name.empty()) {
             return nullptr;
         }
-        if (!seenNames.insert(member.name).second) {
+        if (!seenNames.insert(entry.name).second) {
             return nullptr;
         }
     }
-
-    return std::make_shared<StructType>(std::move(tag), std::move(members), isConst, isVolatile);
+    return std::make_shared<EnumType>(std::move(tag), std::move(enumerators), isConst, isVolatile);
 }
