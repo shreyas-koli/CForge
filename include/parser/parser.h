@@ -60,7 +60,7 @@ public:
     std::unique_ptr<VarDecl> parseVarDecl();
     std::unique_ptr<VarDecl> parseVariableDeclaration();
 
-    // Struct, Union & Enum definition parsing (Day 64, Day 68A, Day 68B)
+    // Struct, Union, Enum & Typedef declaration parsing (Day 64, Day 68A, Day 68B, Day 69A)
     // Grammar:
     //   struct-declaration:
     //       'struct' identifier '{' struct-member-declaration+ '}' ';'
@@ -68,9 +68,12 @@ public:
     //       'union' identifier '{' union-member-declaration+ '}' ';'
     //   enum-declaration:
     //       'enum' identifier '{' enumerator (',' enumerator)* ','? '}' ';'
+    //   typedef-declaration:
+    //       'typedef' declaration-specifiers declarator ';'
     std::unique_ptr<StructDecl> parseStructDeclaration();
     std::unique_ptr<UnionDecl> parseUnionDeclaration();
     std::unique_ptr<EnumDecl> parseEnumDeclaration();
+    std::unique_ptr<TypedefDecl> parseTypedefDeclaration();
 
     // Statement parsing (Day 28)
     // Entry point for statement parsing. Currently parses compound statements.
@@ -185,6 +188,22 @@ public:
     std::shared_ptr<EnumType> lookupEnumTag(const std::string& tag) const;
     bool hasEnumTag(const std::string& tag) const;
 
+    // Parser-visible typedef alias and ordinary identifier scope management (Day 69A)
+    enum class ParserNameKind {
+        Typedef,
+        Ordinary,
+    };
+    struct ParserNameEntry {
+        ParserNameKind kind{ParserNameKind::Typedef};
+        std::shared_ptr<Type> type;
+    };
+
+    void pushNameScope();
+    void popNameScope();
+    void recordOrdinaryName(const std::string& name);
+    std::shared_ptr<Type> lookupTypedef(const std::string& name) const;
+    bool isTypedefName(const std::string& name) const;
+
     // Parser State & Lookahead Helpers
     bool isAtEnd() const;
     const Token& peek() const;
@@ -212,4 +231,5 @@ private:
     std::string m_errorMessage;
     std::string m_filename{};
     std::unordered_map<std::string, TagEntry> m_tags;
+    std::vector<std::unordered_map<std::string, ParserNameEntry>> m_nameScopes;
 };

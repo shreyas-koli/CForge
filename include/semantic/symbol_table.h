@@ -5,6 +5,7 @@
 #include "ast/function.h"
 #include "ast/program.h"
 #include "ast/storage_class.h"
+#include "ast/typedef_decl.h"
 #include "ast/var_decl.h"
 #include "ast/variable_declaration.h"
 #include "types/type.h"
@@ -27,6 +28,7 @@ enum class SymbolKind {
     Variable,
     Function,
     EnumConstant,
+    Typedef,
 };
 
 const char* symbolKindToString(SymbolKind kind);
@@ -63,6 +65,7 @@ public:
     bool isVariable() const { return m_kind == SymbolKind::Variable; }
     bool isFunction() const { return m_kind == SymbolKind::Function; }
     bool isEnumConstant() const { return m_kind == SymbolKind::EnumConstant; }
+    bool isTypedef() const { return m_kind == SymbolKind::Typedef; }
 
     // Enumerator constant value accessors (Day 68B)
     int enumValue() const noexcept { return m_enumValue; }
@@ -173,10 +176,16 @@ public:
                                      SourceLocation loc = {},
                                      const ASTNode* astNode = nullptr);
 
+    static Symbol createTypedef(std::string name,
+                                std::shared_ptr<Type> aliasedType,
+                                SourceLocation loc = {},
+                                const ASTNode* astNode = nullptr);
+
     // Factory methods from AST nodes
     static Symbol fromVarDecl(const VarDecl& varDecl);
     static Symbol fromFunction(const Function& fn);
     static Symbol fromVariableDeclaration(const VariableDeclaration& varDecl);
+    static Symbol fromTypedefDecl(const TypedefDecl& typedefDecl);
 
     // Textual representation
     std::string toString() const;
@@ -235,6 +244,7 @@ public:
     bool insert(const Function& fnDecl);
     bool insert(const VariableDeclaration& varDecl);
     bool insert(const EnumDecl& enumDecl);
+    bool insert(const TypedefDecl& typedefDecl);
     void insertOrAssign(const Symbol& symbol);
 
     // Lookup (searches innermost to outermost scope)

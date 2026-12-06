@@ -107,6 +107,7 @@ TokenType lookupKeyword(const std::string& text) {
         {"struct",   TokenType::Keyword},
         {"union",    TokenType::Keyword},
         {"enum",     TokenType::Keyword},
+        {"typedef",  TokenType::Keyword},
     };
 
     auto it = keywords.find(text);

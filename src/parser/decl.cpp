@@ -3,6 +3,7 @@
 #include "ast/struct_decl.h"
 #include "ast/union_decl.h"
 #include "ast/enum_decl.h"
+#include "ast/typedef_decl.h"
 #include "ast/variable_declaration.h"
 #include "ast/var_decl.h"
 #include "ast/program.h"
@@ -41,12 +42,14 @@ static bool isDeclarationSpecifier(const Token& tok) {
 }
 
 bool Parser::isDeclarationSpecifier(const Token& tok) const {
-    return ::isDeclarationSpecifier(tok);
+    return ::isDeclarationSpecifier(tok) ||
+           (tok.type == TokenType::Identifier && isTypedefName(tok.lexeme));
 }
 
 struct DeclSpecifiers {
     StorageClass storageClass{StorageClass::None};
     std::string storageClassToken;
+    bool isTypedef{false};
     bool isConst{false};
     bool isVolatile{false};
     TypeKind typeKind{TypeKind::Unknown};
@@ -60,10 +63,10 @@ struct DeclSpecifiers {
 static std::shared_ptr<Type> buildSpecifierType(const DeclSpecifiers& specs) {
     if (specs.aggregateType) {
         std::shared_ptr<Type> result = specs.aggregateType;
-        if (specs.isConst) {
+        if (specs.isConst && !result->isConst()) {
             result = result->withConst(true);
         }
-        if (specs.isVolatile && result) {
+        if (specs.isVolatile && result && !result->isVolatile()) {
             result = result->withVolatile(true);
         }
         return result;
@@ -83,14 +86,58 @@ static const char* tagKindKeyword(TagKind kind) noexcept {
 static bool parseDeclarationSpecifiers(Parser& parser, DeclSpecifiers& specs,
                                        bool allowStorageClass = true,
                                        bool allowRegisterOnly = false,
-                                       bool allowTagSpecifier = false) {
+                                       bool allowTagSpecifier = false,
+                                       bool allowTypedefSpecifier = true,
+                                       bool allowTypedefKeyword = false) {
     while (!parser.isAtEnd()) {
         const Token& tok = parser.peek();
+        if (tok.type == TokenType::Identifier) {
+            if (!allowTypedefSpecifier || specs.hasType) {
+                break;
+            }
+            auto resolvedTypedef = parser.lookupTypedef(tok.lexeme);
+            if (!resolvedTypedef) {
+                break;
+            }
+            Token aliasTok = parser.advance();
+            if (!specs.hasLoc) {
+                specs.loc = parser.makeLocation(aliasTok);
+                specs.hasLoc = true;
+            }
+            specs.hasType = true;
+            specs.typeKind = resolvedTypedef->kind();
+            specs.aggregateType = std::move(resolvedTypedef);
+            specs.lastSpecifierTok = aliasTok;
+            continue;
+        }
         if (tok.type != TokenType::Keyword) {
             break;
         }
 
-        // 1. Storage-class specifiers (Day 42)
+        // 1. Storage-class specifiers (Day 42) and 'typedef' (Day 69A)
+        if (tok.lexeme == "typedef") {
+            if (!allowTypedefKeyword) {
+                parser.error("'typedef' specifier is not allowed here");
+                return false;
+            }
+            if (specs.isTypedef) {
+                parser.error("Duplicate 'typedef' specifier");
+                return false;
+            }
+            if (specs.storageClass != StorageClass::None) {
+                parser.error("Cannot combine 'typedef' with '" + specs.storageClassToken + "'");
+                return false;
+            }
+            Token tdTok = parser.advance();
+            if (!specs.hasLoc) {
+                specs.loc = parser.makeLocation(tdTok);
+                specs.hasLoc = true;
+            }
+            specs.isTypedef = true;
+            specs.lastSpecifierTok = tdTok;
+            continue;
+        }
+
         if (tok.lexeme == "static" || tok.lexeme == "extern" || tok.lexeme == "register") {
             if (!allowStorageClass) {
                 parser.error("Storage class specifier not allowed here");
@@ -98,6 +145,10 @@ static bool parseDeclarationSpecifiers(Parser& parser, DeclSpecifiers& specs,
             }
             if (allowRegisterOnly && tok.lexeme != "register") {
                 parser.error("Parameter cannot have '" + tok.lexeme + "' storage class");
+                return false;
+            }
+            if (specs.isTypedef) {
+                parser.error("Cannot combine 'typedef' with '" + tok.lexeme + "'");
                 return false;
             }
 
@@ -223,6 +274,10 @@ static bool parseDeclarationSpecifiers(Parser& parser, DeclSpecifiers& specs,
             parser.error("Expected type specifier after 'const'");
         } else if (specs.isVolatile) {
             parser.error("Expected type specifier after 'volatile'");
+        } else if (specs.isTypedef && !parser.isAtEnd() && parser.check(TokenType::Identifier)) {
+            parser.error("Unknown type name '" + parser.peek().lexeme + "'");
+        } else if (specs.isTypedef) {
+            parser.error("Expected type specifier after 'typedef'");
         } else if (specs.storageClass != StorageClass::None) {
             parser.error("Expected type specifier after '" + specs.storageClassToken + "'");
         } else {
@@ -388,8 +443,22 @@ std::unique_ptr<Function> Parser::parseFunctionDeclaration() {
 
     // Lookahead scan: count declaration specifier tokens to find the identifier and '('
     std::size_t offset = 0;
-    while (isDeclarationSpecifier(peekAt(offset))) {
-        offset++;
+    bool seenType = false;
+    while (true) {
+        const Token& t = peekAt(offset);
+        if (::isDeclarationSpecifier(t)) {
+            if (isPrimitiveTypeToken(t)) {
+                seenType = true;
+            }
+            offset++;
+            continue;
+        }
+        if (!seenType && t.type == TokenType::Identifier && isTypedefName(t.lexeme)) {
+            seenType = true;
+            offset++;
+            continue;
+        }
+        break;
     }
 
     if (offset == 0) {
@@ -422,7 +491,8 @@ std::unique_ptr<Function> Parser::parseFunctionDeclaration() {
 
     // It is a function declaration: parse declaration specifiers
     DeclSpecifiers specs;
-    if (!parseDeclarationSpecifiers(*this, specs, /*allowStorageClass=*/true, /*allowRegisterOnly=*/false)) {
+    if (!parseDeclarationSpecifiers(*this, specs, /*allowStorageClass=*/true, /*allowRegisterOnly=*/false,
+                                    /*allowTagSpecifier=*/false, /*allowTypedefSpecifier=*/true)) {
         return nullptr;
     }
 
@@ -434,7 +504,7 @@ std::unique_ptr<Function> Parser::parseFunctionDeclaration() {
     Token nameTok = advance();
     std::string name = nameTok.lexeme;
 
-    auto returnTypeObj = getPrimitiveType(specs.typeKind, specs.isConst, specs.isVolatile);
+    auto returnTypeObj = buildSpecifierType(specs);
     auto function = std::make_unique<Function>(std::move(name), std::move(returnTypeObj), specs.loc, false,
                                                ParameterListKind::Unspecified, specs.storageClass);
 
@@ -485,7 +555,8 @@ std::unique_ptr<Function> Parser::parseFunctionDeclaration() {
             }
 
             DeclSpecifiers paramSpecs;
-            if (!parseDeclarationSpecifiers(*this, paramSpecs, /*allowStorageClass=*/true, /*allowRegisterOnly=*/true)) {
+            if (!parseDeclarationSpecifiers(*this, paramSpecs, /*allowStorageClass=*/true, /*allowRegisterOnly=*/true,
+                                            /*allowTagSpecifier=*/false, /*allowTypedefSpecifier=*/true)) {
                 return nullptr;
             }
 
@@ -494,7 +565,7 @@ std::unique_ptr<Function> Parser::parseFunctionDeclaration() {
                 return nullptr;
             }
 
-            auto typeObj = getPrimitiveType(paramSpecs.typeKind, paramSpecs.isConst, paramSpecs.isVolatile);
+            auto typeObj = buildSpecifierType(paramSpecs);
 
             // Parameter name: optional in prototypes, required in definitions
             std::string paramName;
@@ -538,6 +609,7 @@ std::unique_ptr<Function> Parser::parseFunctionDeclaration() {
     if (peek().type == TokenType::Punctuation && peek().lexeme == ";") {
         advance(); // consume ';'
         function->setIsDefinition(false);
+        recordOrdinaryName(function->name());
         return function;
     }
 
@@ -579,6 +651,7 @@ std::unique_ptr<Function> Parser::parseFunctionDeclaration() {
             return nullptr;
         }
 
+        recordOrdinaryName(function->name());
         return function;
     }
 
@@ -613,7 +686,7 @@ std::unique_ptr<VarDecl> Parser::parseVarDecl() {
 
     DeclSpecifiers specs;
     if (!parseDeclarationSpecifiers(*this, specs, /*allowStorageClass=*/true, /*allowRegisterOnly=*/false,
-                                    /*allowStructSpecifier=*/true)) {
+                                    /*allowTagSpecifier=*/true, /*allowTypedefSpecifier=*/true)) {
         return nullptr;
     }
 
@@ -728,6 +801,7 @@ std::unique_ptr<VarDecl> Parser::parseVarDecl() {
     }
     advance(); // consume ';'
 
+    recordOrdinaryName(name);
     return std::make_unique<VarDecl>(std::move(type), std::move(name), std::move(initializer), specs.loc, specs.storageClass);
 }
 
@@ -825,11 +899,13 @@ static bool parseAggregateDefinition(Parser& parser,
 
     while (!parser.isAtEnd() && !(parser.check(TokenType::Punctuation) && parser.peek().lexeme == "}")) {
         DeclSpecifiers memSpecs;
-        if (!parseDeclarationSpecifiers(parser, memSpecs, /*allowStorageClass=*/false, /*allowRegisterOnly=*/false)) {
+        if (!parseDeclarationSpecifiers(parser, memSpecs, /*allowStorageClass=*/false,
+                                        /*allowRegisterOnly=*/false, /*allowTagSpecifier=*/false,
+                                        /*allowTypedefSpecifier=*/true)) {
             return false;
         }
 
-        auto memType = getPrimitiveType(memSpecs.typeKind, memSpecs.isConst, memSpecs.isVolatile);
+        auto memType = buildSpecifierType(memSpecs);
         parsePointerDeclarators(parser, memType);
 
         // Reject direct 'void' object members (while allowing 'void *' pointers)
@@ -1251,21 +1327,165 @@ bool Parser::hasEnumTag(const std::string& tag) const {
     return lookupEnumTag(tag) != nullptr;
 }
 
+// =============================================================================
+// Parser::parseTypedefDeclaration() — Day 69A Type Aliases
+// =============================================================================
+//
+// Grammar:
+//   typedef-declaration:
+//       'typedef' declaration-specifiers pointer-declarators? identifier array-dimensions? ';'
+//
+std::unique_ptr<TypedefDecl> Parser::parseTypedefDeclaration() {
+    if (isAtEnd()) {
+        return nullptr;
+    }
+
+    DeclSpecifiers specs;
+    if (!parseDeclarationSpecifiers(*this, specs,
+                                    /*allowStorageClass=*/true,
+                                    /*allowRegisterOnly=*/false,
+                                    /*allowTagSpecifier=*/true,
+                                    /*allowTypedefSpecifier=*/true,
+                                    /*allowTypedefKeyword=*/true)) {
+        return nullptr;
+    }
+
+    if (!specs.isTypedef) {
+        error("Expected 'typedef' keyword");
+        return nullptr;
+    }
+
+    auto type = buildSpecifierType(specs);
+    if (!type) {
+        error("Expected valid underlying type in typedef");
+        return nullptr;
+    }
+
+    parsePointerDeclarators(*this, type);
+
+    if (!isAtEnd() && check(TokenType::Punctuation) && peek().lexeme == "(") {
+        error("Complex parenthesized declarators in typedef are not supported");
+        return nullptr;
+    }
+
+    if (isAtEnd() || !check(TokenType::Identifier)) {
+        error("Expected typedef name identifier");
+        return nullptr;
+    }
+
+    Token nameTok = advance();
+    std::string aliasName = nameTok.lexeme;
+    SourceLocation nameLoc = makeLocation(nameTok);
+
+    bool unusedUnsized = false;
+    if (!parseArrayDimensions(*this, type, /*allowUnsized=*/false, unusedUnsized)) {
+        return nullptr;
+    }
+
+    if (!isAtEnd() && check(TokenType::Operator) && peek().lexeme == "=") {
+        error("Typedef declaration '" + aliasName + "' cannot have an initializer");
+        return nullptr;
+    }
+
+    if (!isAtEnd() && check(TokenType::Punctuation) && peek().lexeme == ",") {
+        error("Multiple declarators in a single typedef declaration are not supported");
+        return nullptr;
+    }
+
+    if (isAtEnd() || !check(TokenType::Punctuation) || peek().lexeme != ";") {
+        error("Expected ';' after typedef declaration '" + aliasName + "'");
+        return nullptr;
+    }
+    advance(); // consume ';'
+
+    if (m_nameScopes.empty()) {
+        m_nameScopes.emplace_back();
+    }
+    auto& currentScope = m_nameScopes.back();
+    auto existingIt = currentScope.find(aliasName);
+    if (existingIt != currentScope.end() && existingIt->second.kind == ParserNameKind::Typedef) {
+        if (!existingIt->second.type || !type || !existingIt->second.type->equals(*type)) {
+            error("Typedef redefinition with different types ('" + type->toString() +
+                  "' vs '" + (existingIt->second.type ? existingIt->second.type->toString() : "<unknown>") + "')");
+            return nullptr;
+        }
+    } else if (existingIt == currentScope.end()) {
+        currentScope.emplace(aliasName, ParserNameEntry{ParserNameKind::Typedef, type});
+    }
+
+    return std::make_unique<TypedefDecl>(
+        std::move(aliasName), std::move(type), nameLoc, specs.loc);
+}
+
+void Parser::pushNameScope() {
+    m_nameScopes.emplace_back();
+}
+
+void Parser::popNameScope() {
+    if (m_nameScopes.size() > 1) {
+        m_nameScopes.pop_back();
+    }
+}
+
+void Parser::recordOrdinaryName(const std::string& name) {
+    if (name.empty()) {
+        return;
+    }
+    if (m_nameScopes.empty()) {
+        m_nameScopes.emplace_back();
+    }
+    auto& currentScope = m_nameScopes.back();
+    if (currentScope.find(name) == currentScope.end()) {
+        currentScope.emplace(name, ParserNameEntry{ParserNameKind::Ordinary, nullptr});
+    }
+}
+
+std::shared_ptr<Type> Parser::lookupTypedef(const std::string& name) const {
+    for (auto it = m_nameScopes.rbegin(); it != m_nameScopes.rend(); ++it) {
+        auto found = it->find(name);
+        if (found != it->end()) {
+            if (found->second.kind == ParserNameKind::Typedef) {
+                return found->second.type;
+            }
+            return nullptr; // Shadowed by ordinary variable/function in inner scope
+        }
+    }
+    return nullptr;
+}
+
+bool Parser::isTypedefName(const std::string& name) const {
+    return lookupTypedef(name) != nullptr;
+}
+
 enum class TopLevelTagKind {
     None,
+    TypedefDeclaration,
     StructDefinitionOrUnsupported,
     UnionDefinitionOrUnsupported,
     EnumDefinitionOrUnsupported,
     ObjectDeclaration,
+    TypedefLedDeclaration,
 };
 
 static TopLevelTagKind classifyTopLevelTag(const Parser& parser) {
     std::size_t qOffset = 0;
-    while (isTypeQualifier(parser.peekAt(qOffset)) || isStorageClassSpecifier(parser.peekAt(qOffset))) {
-        qOffset++;
+    while (true) {
+        const Token& tok = parser.peekAt(qOffset);
+        if (tok.type == TokenType::Keyword && tok.lexeme == "typedef") {
+            return TopLevelTagKind::TypedefDeclaration;
+        }
+        if (isTypeQualifier(tok) || isStorageClassSpecifier(tok)) {
+            qOffset++;
+            continue;
+        }
+        break;
     }
 
     const Token& kw = parser.peekAt(qOffset);
+    if (kw.type == TokenType::Identifier && parser.isTypedefName(kw.lexeme)) {
+        return TopLevelTagKind::TypedefLedDeclaration;
+    }
+
     if (kw.type != TokenType::Keyword ||
         (kw.lexeme != "struct" && kw.lexeme != "union" && kw.lexeme != "enum")) {
         return TopLevelTagKind::None;
@@ -1309,6 +1529,9 @@ std::unique_ptr<Program> Parser::parseProgram() {
     while (!isAtEnd()) {
         std::unique_ptr<Statement> decl;
         switch (classifyTopLevelTag(*this)) {
+            case TopLevelTagKind::TypedefDeclaration:
+                decl = parseTypedefDeclaration();
+                break;
             case TopLevelTagKind::StructDefinitionOrUnsupported:
                 decl = parseStructDeclaration();
                 break;
@@ -1320,6 +1543,12 @@ std::unique_ptr<Program> Parser::parseProgram() {
                 break;
             case TopLevelTagKind::ObjectDeclaration:
                 decl = parseVarDecl();
+                break;
+            case TopLevelTagKind::TypedefLedDeclaration:
+                decl = parseFunctionDeclaration();
+                if (!decl && !hasError()) {
+                    decl = parseVarDecl();
+                }
                 break;
             case TopLevelTagKind::None:
                 decl = parseDeclaration();

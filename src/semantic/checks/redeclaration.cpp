@@ -123,6 +123,9 @@ bool RedeclarationChecker::checkStatement(const Statement& stmt) {
     if (const auto* ed = dynamic_cast<const EnumDecl*>(&stmt)) {
         return checkEnumDecl(*ed);
     }
+    if (const auto* td = dynamic_cast<const TypedefDecl*>(&stmt)) {
+        return checkTypedefDecl(*td);
+    }
     if (const auto* ifStmt = dynamic_cast<const IfStmt*>(&stmt)) {
         bool ok = true;
         if (ifStmt->thenBranch()) {
@@ -173,7 +176,7 @@ bool RedeclarationChecker::checkFunction(const Function& fn) {
     bool ok = true;
 
     if (existing != nullptr) {
-        if (existing->isVariable() || existing->isEnumConstant()) {
+        if (existing->isVariable() || existing->isEnumConstant() || existing->isTypedef()) {
             reportDuplicate(name, fn.location(), existing);
             ok = false;
         } else if (existing->isFunction()) {
@@ -280,6 +283,23 @@ bool RedeclarationChecker::checkEnumDecl(const EnumDecl& enumDecl) {
         return false; // Preserve existing valid symbols; avoid partial registration
     }
     return m_table.insert(enumDecl);
+}
+
+bool RedeclarationChecker::checkTypedefDecl(const TypedefDecl& typedefDecl) {
+    const std::string& name = typedefDecl.name();
+    if (name.empty() || !typedefDecl.aliasedType()) {
+        return false;
+    }
+    const Symbol* existing = m_table.lookupCurrentScope(name);
+    if (existing != nullptr) {
+        if (existing->isTypedef() && existing->type() &&
+            existing->type()->equals(*typedefDecl.aliasedType())) {
+            return true; // C17 §6.7.3: equivalent non-VM typedef redeclaration permitted
+        }
+        reportDuplicate(name, typedefDecl.location(), existing);
+        return false;
+    }
+    return m_table.insert(typedefDecl);
 }
 
 // =============================================================================

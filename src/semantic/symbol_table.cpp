@@ -12,6 +12,7 @@ const char* symbolKindToString(SymbolKind kind) {
         case SymbolKind::Variable:     return "Variable";
         case SymbolKind::Function:     return "Function";
         case SymbolKind::EnumConstant: return "EnumConstant";
+        case SymbolKind::Typedef:      return "Typedef";
         default:                       return "Unknown";
     }
 }
@@ -52,6 +53,13 @@ Symbol Symbol::createEnumConstant(std::string name,
     return sym;
 }
 
+Symbol Symbol::createTypedef(std::string name,
+                             std::shared_ptr<Type> aliasedType,
+                             SourceLocation loc,
+                             const ASTNode* astNode) {
+    return Symbol(std::move(name), SymbolKind::Typedef, std::move(aliasedType), loc, StorageClass::None, astNode);
+}
+
 Symbol Symbol::createFunction(std::string name,
                              std::shared_ptr<Type> returnType,
                              std::vector<std::shared_ptr<Type>> paramTypes,
@@ -83,6 +91,15 @@ Symbol Symbol::fromVariableDeclaration(const VariableDeclaration& varDecl) {
                   varDecl.location(),
                   varDecl.storageClass(),
                   &varDecl);
+}
+
+Symbol Symbol::fromTypedefDecl(const TypedefDecl& typedefDecl) {
+    return Symbol(typedefDecl.name(),
+                  SymbolKind::Typedef,
+                  typedefDecl.aliasedTypeShared(),
+                  typedefDecl.location(),
+                  StorageClass::None,
+                  &typedefDecl);
 }
 
 Symbol Symbol::fromFunction(const Function& fn) {
@@ -121,6 +138,8 @@ std::string Symbol::toString() const {
     } else if (m_kind == SymbolKind::EnumConstant) {
         ss << ", type=" << (m_type ? m_type->toString() : "int")
            << ", value=" << m_enumValue;
+    } else if (m_kind == SymbolKind::Typedef) {
+        ss << ", aliasedType=" << (m_type ? m_type->toString() : "unknown");
     } else if (m_kind == SymbolKind::Function) {
         ss << ", return=" << (m_type ? m_type->toString() : "void");
         ss << ", params=(";
@@ -258,6 +277,13 @@ bool SymbolTable::insert(const EnumDecl& enumDecl) {
             entries[i].name, entries[i].value, enumDecl.enumeratorLocation(i), &enumDecl));
     }
     return true;
+}
+
+bool SymbolTable::insert(const TypedefDecl& typedefDecl) {
+    if (typedefDecl.name().empty() || !typedefDecl.aliasedType()) {
+        return false;
+    }
+    return insert(Symbol::fromTypedefDecl(typedefDecl));
 }
 
 void SymbolTable::insertOrAssign(const Symbol& symbol) {
@@ -453,6 +479,8 @@ void SymbolTable::populate(const Program& program) {
             insert(*varLegacy);
         } else if (const auto* ed = dynamic_cast<const EnumDecl*>(stmt.get())) {
             insert(*ed);
+        } else if (const auto* td = dynamic_cast<const TypedefDecl*>(stmt.get())) {
+            insert(*td);
         }
     }
 }
@@ -480,6 +508,8 @@ void SymbolTable::populate(const std::vector<std::unique_ptr<Statement>>& statem
             insert(*varLegacy);
         } else if (const auto* ed = dynamic_cast<const EnumDecl*>(stmt.get())) {
             insert(*ed);
+        } else if (const auto* td = dynamic_cast<const TypedefDecl*>(stmt.get())) {
+            insert(*td);
         }
     }
 }
@@ -495,6 +525,8 @@ void SymbolTable::populate(const ASTNode& node) {
         insert(*varLegacy);
     } else if (const auto* ed = dynamic_cast<const EnumDecl*>(&node)) {
         insert(*ed);
+    } else if (const auto* td = dynamic_cast<const TypedefDecl*>(&node)) {
+        insert(*td);
     }
 }
 

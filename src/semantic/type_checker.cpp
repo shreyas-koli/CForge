@@ -169,7 +169,7 @@ static bool isPointerAssignable(const PointerType& source, const PointerType& de
 bool TypeChecker::isLvalueExpr(const Expression* expr) const {
     if (const auto* id = dynamic_cast<const IdentifierExpression*>(expr)) {
         const Symbol* sym = m_table.lookup(id->name());
-        if (sym && sym->isEnumConstant()) {
+        if (sym && (sym->isEnumConstant() || sym->isTypedef())) {
             return false;
         }
         return true;
@@ -339,6 +339,11 @@ std::shared_ptr<Type> TypeChecker::inferIdentifier(const IdentifierExpression& i
     const Symbol* sym = m_table.lookup(id.name());
     if (!sym) {
         // Do not report type error for undeclared identifier to avoid cascading diagnostics
+        return nullptr;
+    }
+    if (sym->isTypedef()) {
+        reportError("unexpected type name '" + id.name() + "' in expression",
+                    id.location(), id.name());
         return nullptr;
     }
     return sym->getType();
@@ -992,6 +997,10 @@ bool TypeChecker::checkStatement(const Statement& stmt) {
     }
     if (const auto* ed = dynamic_cast<const EnumDecl*>(&stmt)) {
         (void)m_table.insert(*ed);
+        return true;
+    }
+    if (const auto* td = dynamic_cast<const TypedefDecl*>(&stmt)) {
+        (void)m_table.insert(*td);
         return true;
     }
     return true;

@@ -71,6 +71,10 @@ std::unique_ptr<Statement> Parser::parseBlockItem() {
         return nullptr;
     }
 
+    if (check(TokenType::Keyword) && peek().lexeme == "typedef") {
+        return parseTypedefDeclaration();
+    }
+
     if (isDeclarationSpecifier(peek())) {
         return parseVarDecl();
     }
@@ -108,6 +112,12 @@ std::unique_ptr<CompoundStmt> Parser::parseCompoundStatement() {
     Token openBrace = advance(); // consume '{'
     SourceLocation loc = makeLocation(openBrace);
     auto compound = std::make_unique<CompoundStmt>(loc);
+
+    struct NameScopeGuard {
+        Parser& parser;
+        explicit NameScopeGuard(Parser& p) : parser(p) { parser.pushNameScope(); }
+        ~NameScopeGuard() { parser.popNameScope(); }
+    } scopeGuard(*this);
 
     while (!isAtEnd() && !(check(TokenType::Punctuation) && peek().lexeme == "}")) {
         auto stmt = parseBlockItem();

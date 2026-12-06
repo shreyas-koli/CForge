@@ -357,6 +357,10 @@ bool CallChecker::checkStatement(const Statement& stmt) {
         (void)m_table.insert(*ed);
         return true;
     }
+    if (const auto* td = dynamic_cast<const TypedefDecl*>(&stmt)) {
+        (void)m_table.insert(*td);
+        return true;
+    }
     return true;
 }
 

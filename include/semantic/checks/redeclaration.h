@@ -4,6 +4,7 @@
 #include "ast/compound_stmt.h"
 #include "ast/enum_decl.h"
 #include "ast/function.h"
+#include "ast/typedef_decl.h"
 #include "ast/program.h"
 #include "ast/statement.h"
 #include "ast/var_decl.h"
@@ -98,6 +99,7 @@ private:
     bool checkVarDecl(const VarDecl& varDecl);
     bool checkVariableDeclaration(const VariableDeclaration& varDecl);
     bool checkEnumDecl(const EnumDecl& enumDecl);
+    bool checkTypedefDecl(const TypedefDecl& typedefDecl);
 
     void reportDuplicate(const std::string& name,
                          SourceLocation loc,

@@ -3,12 +3,16 @@
 Parser::Parser(std::vector<Token> tokens, std::string filename)
     : m_tokens(std::move(tokens))
     , m_current(0)
-    , m_filename(std::move(filename)) {}
+    , m_filename(std::move(filename)) {
+    m_nameScopes.emplace_back();
+}
 
 Parser::Parser(Lexer& lexer, std::string filename)
     : m_tokens(lexer.tokenize())
     , m_current(0)
-    , m_filename(std::move(filename)) {}
+    , m_filename(std::move(filename)) {
+    m_nameScopes.emplace_back();
+}
 
 bool Parser::isAtEnd() const {
     if (m_current >= m_tokens.size()) {

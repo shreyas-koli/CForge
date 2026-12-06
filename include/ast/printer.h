@@ -10,6 +10,7 @@ class Function;
 class StructDecl;
 class UnionDecl;
 class EnumDecl;
+class TypedefDecl;
 class VariableDeclaration;
 class VarDecl;
 class LiteralExpression;
@@ -62,6 +63,7 @@ private:
     void printStructDecl(std::ostream& out, const StructDecl* sd, int level) const;
     void printUnionDecl(std::ostream& out, const UnionDecl* ud, int level) const;
     void printEnumDecl(std::ostream& out, const EnumDecl* ed, int level) const;
+    void printTypedefDecl(std::ostream& out, const TypedefDecl* td, int level) const;
     void printVariableDeclaration(std::ostream& out, const VariableDeclaration* var, int level) const;
     void printVarDecl(std::ostream& out, const VarDecl* var, int level) const;
     void printLiteral(std::ostream& out, const LiteralExpression* lit, int level) const;

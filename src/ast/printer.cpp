@@ -21,6 +21,7 @@
 #include "ast/unary_expr.h"
 #include "ast/union_decl.h"
 #include "ast/enum_decl.h"
+#include "ast/typedef_decl.h"
 #include "ast/variable_declaration.h"
 #include "ast/var_decl.h"
 #include "ast/while_stmt.h"
@@ -61,6 +62,8 @@ void ASTPrinter::printNode(std::ostream& out, const ASTNode* node, int level) co
         printUnionDecl(out, ud, level);
     } else if (auto* ed = dynamic_cast<const EnumDecl*>(node)) {
         printEnumDecl(out, ed, level);
+    } else if (auto* td = dynamic_cast<const TypedefDecl*>(node)) {
+        printTypedefDecl(out, td, level);
     } else if (auto* var = dynamic_cast<const VariableDeclaration*>(node)) {
         printVariableDeclaration(out, var, level);
     } else if (auto* vd = dynamic_cast<const VarDecl*>(node)) {
@@ -168,6 +171,12 @@ void ASTPrinter::printEnumDecl(std::ostream& out, const EnumDecl* ed, int level)
         out << makeIndent(level + 1)
             << e.name << " = " << e.value << "\n";
     }
+}
+
+void ASTPrinter::printTypedefDecl(std::ostream& out, const TypedefDecl* td, int level) const {
+    out << makeIndent(level) << "TypedefDecl: " << td->name() << "\n"
+        << makeIndent(level + 1) << "Aliased type: "
+        << (td->aliasedType() ? td->aliasedType()->toString() : "<unknown>") << "\n";
 }
 
 void ASTPrinter::printVariableDeclaration(std::ostream& out, const VariableDeclaration* var, int level) const {
